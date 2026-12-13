@@ -1,26 +1,24 @@
 # iroh-address-lookups
 
-> **This is a fork, and it carries no functional change.**
+> **This is a fork of
+> [`n0-computer/iroh-address-lookups`](https://github.com/n0-computer/iroh-address-lookups).**
 >
-> It exists to repoint five dependency lines — `iroh`, `iroh-base`, `iroh-dns`
-> in the two member manifests — from crates.io at
-> [`agent-habilis/iroh`](https://github.com/agent-habilis/iroh). Nothing else
-> differs from upstream `n0-computer/iroh-address-lookups`, and nothing here is
-> upstreamable: n0 will never point their crates at our fork.
+> It differs from upstream in 2 ways:
 >
-> **Why it has to exist.** These two crates sit between
-> [`habilis-network`](https://github.com/agent-habilis/habilis-network) and iroh. habilis-network needs a
-> forked iroh (relay-teardown and mapped-addrs fixes); these named the crates.io
-> one, so every graph containing both got *two* irohs, and the `AddressLookup`
-> impls stopped satisfying the trait the forked `Endpoint` hands back — an
-> `E0308` on types that look identical. A dependency declaration cannot redirect
-> a third party's edge; only `[patch.crates-io]` can, and cargo honours that
-> only in a workspace root and never inherits it. So the alternative was every
-> consumer of habilis-network restating the same three patch lines by hand, silently
-> broken the moment one drifted.
+> - The `iroh`, `iroh-base` and `iroh-dns` lines of the 2 member manifests
+>   point at [`agent-habilis/iroh`](https://github.com/agent-habilis/iroh).
+> - `iroh-mainline-address-lookup` tries a failed DHT publish again after 5 s.
+>   Upstream waits 1 hour.
 >
-> **Delete this fork** the moment the underlying iroh patches land upstream and
-> habilis-network can name the published crates again.
+> **Why the pins exist.** These 2 crates sit between
+> [`habilis-network`](https://github.com/agent-habilis/habilis-network) and iroh.
+> habilis-network needs a forked iroh. If these crates name the crates.io one,
+> the graph gets 2 irohs, and the `AddressLookup` impls do not satisfy the trait
+> of the forked `Endpoint` (`E0308` on types that look identical). Cargo obeys
+> `[patch.crates-io]` only in a workspace root, so every consumer would have to
+> restate the patch by hand.
+>
+> **Delete this fork** when the iroh patches and the publish retry are upstream.
 
 Optional Address Lookup services for [iroh](https://github.com/n0-computer/iroh).
 
