@@ -147,7 +147,7 @@ impl Subscribers {
             if let Err(err) = subscriber.try_send(item.clone()) {
                 match err {
                     TrySendError::Full(_) => {
-                        warn!(?item, idx = i, "mdns subscriber is blocked, dropping item")
+                        debug!(?item, idx = i, "mdns subscriber is blocked, dropping item")
                     }
                     TrySendError::Closed(_) => clean_up.push(i),
                 }
@@ -903,6 +903,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(item.endpoint_id(), peer.endpoint_id());
+    }
+
+    #[tokio::test]
+    #[n0_tracing_test::traced_test]
+    async fn a_full_subscriber_is_not_a_warning() {
+        let lookup = quiet_lookup("full-subscriber-log");
+        let peer = sighting(2);
+        let _unread = lookup.subscribe().await;
+        for _ in 0..25 {
+            see(&lookup, &peer).await;
+        }
+        let mut barrier = lookup.resolve(peer.endpoint_id()).unwrap();
+        barrier.next().await.unwrap().unwrap();
+        logs_assert(|lines: &[&str]| {
+            let blocked: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("mdns subscriber is blocked"))
+                .collect();
+            assert!(!blocked.is_empty(), "no event was dropped");
+            match blocked.iter().any(|line| line.contains("WARN")) {
+                true => Err(format!("a warning for a dropped event: {blocked:?}")),
+                false => Ok(()),
+            }
+        });
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
