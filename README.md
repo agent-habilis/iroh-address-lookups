@@ -3,12 +3,16 @@
 > **This is a fork of
 > [`n0-computer/iroh-address-lookups`](https://github.com/n0-computer/iroh-address-lookups).**
 >
-> It differs from upstream in 2 ways:
+> It differs from upstream in 3 ways:
 >
 > - The `iroh`, `iroh-base` and `iroh-dns` lines of the 2 member manifests
 >   point at [`agent-habilis/iroh`](https://github.com/agent-habilis/iroh).
 > - `iroh-mainline-address-lookup` tries a failed DHT publish again after 5 s.
 >   Upstream waits 1 hour.
+> - `iroh-mdns-address-lookup` sends `Discovered` to the subscribers for every
+>   sighting of a peer. Upstream sends it only when the data of the peer changes,
+>   so a late subscriber, a full subscriber channel, or a pending resolve loses
+>   the peer. A subscriber must expect repeats.
 >
 > **Why the pins exist.** These 2 crates sit between
 > [`habilis-network`](https://github.com/agent-habilis/habilis-network) and iroh.
@@ -18,7 +22,7 @@
 > `[patch.crates-io]` only in a workspace root, so every consumer would have to
 > restate the patch by hand.
 >
-> **Delete this fork** when the iroh patches and the publish retry are upstream.
+> **Delete this fork** when the iroh patches and the 2 fixes are upstream.
 
 Optional Address Lookup services for [iroh](https://github.com/n0-computer/iroh).
 
