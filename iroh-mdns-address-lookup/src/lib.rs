@@ -111,7 +111,8 @@ pub struct MdnsAddressLookup {
 
 #[derive(Debug)]
 enum Message {
-    Discovered(String, Peer),
+    Discovered(AddressLookupItem),
+    Expired(EndpointId),
     Resolve(
         EndpointId,
         mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>,
@@ -369,47 +370,32 @@ impl MdnsAddressLookup {
                     Some(msg) => msg,
                 };
                 match msg {
-                    Message::Discovered(discovered_endpoint_id, peer_info) => {
+                    Message::Expired(expired_endpoint_id) => {
+                        if expired_endpoint_id == endpoint_id {
+                            continue;
+                        }
                         trace!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "Mdns Message::Discovered"
+                            ?expired_endpoint_id,
+                            "removing endpoint from Mdns address book"
                         );
-                        let discovered_endpoint_id =
-                            match PublicKey::from_str(&discovered_endpoint_id) {
-                                Ok(endpoint_id) => endpoint_id,
-                                Err(e) => {
-                                    warn!(
-                                        discovered_endpoint_id,
-                                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
-                                    );
-                                    continue;
-                                }
-                            };
-
+                        endpoint_addrs.remove(&expired_endpoint_id);
+                        subscribers.send(DiscoveryEvent::Expired {
+                            endpoint_id: expired_endpoint_id,
+                        });
+                    }
+                    Message::Discovered(item) => {
+                        let discovered_endpoint_id = item.endpoint_id();
+                        trace!(?discovered_endpoint_id, ?item, "Mdns Message::Discovered");
                         if discovered_endpoint_id == endpoint_id {
                             continue;
                         }
 
-                        if peer_info.is_expiry() {
-                            trace!(
-                                ?discovered_endpoint_id,
-                                "removing endpoint from Mdns address book"
-                            );
-                            endpoint_addrs.remove(&discovered_endpoint_id);
-                            subscribers.send(DiscoveryEvent::Expired {
-                                endpoint_id: discovered_endpoint_id,
-                            });
-                            continue;
-                        }
-
-                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
                         if !cache_discovery(&mut endpoint_addrs, item.clone()) {
                             continue;
                         }
                         debug!(
                             ?discovered_endpoint_id,
-                            ?peer_info,
+                            ?item,
                             "adding endpoint to Mdns address book"
                         );
                         let mut resolved = false;
@@ -506,14 +492,24 @@ impl MdnsAddressLookup {
         let callback = move |endpoint_id: &str, peer: &Peer| {
             trace!(endpoint_id, ?peer, "Received peer information from Mdns");
 
+            let endpoint_id = match PublicKey::from_str(endpoint_id) {
+                Ok(endpoint_id) => endpoint_id,
+                Err(e) => {
+                    warn!(
+                        endpoint_id,
+                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
+                    );
+                    return;
+                }
+            };
+            let message = if peer.is_expiry() {
+                Message::Expired(endpoint_id)
+            } else {
+                Message::Discovered(peer_to_discovery_item(peer, &endpoint_id))
+            };
             let sender = sender.clone();
-            let endpoint_id = endpoint_id.to_string();
-            let peer = peer.clone();
             spawn_rt.spawn(async move {
-                sender
-                    .send(Message::Discovered(endpoint_id, peer))
-                    .await
-                    .ok();
+                sender.send(message).await.ok();
             });
         };
         let endpoint_id_str = data_encoding::BASE32_NOPAD
