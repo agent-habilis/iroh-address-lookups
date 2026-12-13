@@ -111,16 +111,13 @@ pub struct MdnsAddressLookup {
 
 #[derive(Debug)]
 enum Message {
-    Discovered(AddressLookupItem),
-    Expired(EndpointId),
+    Discovered(String, Peer),
     Resolve(
         EndpointId,
         mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>,
     ),
     Timeout(EndpointId, usize),
     Subscribe(mpsc::Sender<DiscoveryEvent>),
-    #[cfg(test)]
-    TimeoutCount(tokio::sync::oneshot::Sender<usize>),
 }
 
 /// Manages the list of subscribers that are subscribed to this Address Lookup.
@@ -147,7 +144,7 @@ impl Subscribers {
             if let Err(err) = subscriber.try_send(item.clone()) {
                 match err {
                     TrySendError::Full(_) => {
-                        debug!(?item, idx = i, "mdns subscriber is blocked, dropping item")
+                        warn!(?item, idx = i, "mdns subscriber is blocked, dropping item")
                     }
                     TrySendError::Closed(_) => clean_up.push(i),
                 }
@@ -375,44 +372,55 @@ impl MdnsAddressLookup {
                     Some(msg) => msg,
                 };
                 match msg {
-                    Message::Expired(expired_endpoint_id) => {
-                        if expired_endpoint_id == endpoint_id {
-                            continue;
-                        }
+                    Message::Discovered(discovered_endpoint_id, peer_info) => {
                         trace!(
-                            ?expired_endpoint_id,
-                            "removing endpoint from Mdns address book"
+                            ?discovered_endpoint_id,
+                            ?peer_info,
+                            "Mdns Message::Discovered"
                         );
-                        endpoint_addrs.remove(&expired_endpoint_id);
-                        subscribers.send(DiscoveryEvent::Expired {
-                            endpoint_id: expired_endpoint_id,
-                        });
-                    }
-                    Message::Discovered(item) => {
-                        let discovered_endpoint_id = item.endpoint_id();
-                        trace!(?discovered_endpoint_id, ?item, "Mdns Message::Discovered");
+                        let discovered_endpoint_id =
+                            match PublicKey::from_str(&discovered_endpoint_id) {
+                                Ok(endpoint_id) => endpoint_id,
+                                Err(e) => {
+                                    warn!(
+                                        discovered_endpoint_id,
+                                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
+                                    );
+                                    continue;
+                                }
+                            };
+
                         if discovered_endpoint_id == endpoint_id {
                             continue;
                         }
 
-                        // Every sighting is sent on, not only a change: a subscriber that
-                        // came late, had a full channel, or lost the first sighting to a
-                        // resolve learns of the peer from the next one.
-                        if cache_discovery(&mut endpoint_addrs, item.clone()) {
-                            debug!(
+                        if peer_info.is_expiry() {
+                            trace!(
                                 ?discovered_endpoint_id,
-                                ?item,
-                                "adding endpoint to Mdns address book"
+                                "removing endpoint from Mdns address book"
                             );
+                            endpoint_addrs.remove(&discovered_endpoint_id);
+                            subscribers.send(DiscoveryEvent::Expired {
+                                endpoint_id: discovered_endpoint_id,
+                            });
+                            continue;
                         }
+
+                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
+                        if !cache_discovery(&mut endpoint_addrs, item.clone()) {
+                            continue;
+                        }
+                        debug!(
+                            ?discovered_endpoint_id,
+                            ?peer_info,
+                            "adding endpoint to Mdns address book"
+                        );
                         let mut resolved = false;
                         if let Some(senders) = senders.get(&discovered_endpoint_id) {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
                             resolved = true;
                             for sender in senders.values() {
-                                // A holder that does not read must not stop the actor. A full
-                                // channel loses this item, and the next sighting comes again.
-                                sender.try_send(Ok(item.clone())).ok();
+                                sender.send(Ok(item.clone())).await.ok();
                             }
                         }
 
@@ -460,10 +468,6 @@ impl MdnsAddressLookup {
                             }
                         }
                     }
-                    #[cfg(test)]
-                    Message::TimeoutCount(reply) => {
-                        reply.send(timeouts.len()).ok();
-                    }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
                         subscribers.push(subscriber);
@@ -505,24 +509,14 @@ impl MdnsAddressLookup {
         let callback = move |endpoint_id: &str, peer: &Peer| {
             trace!(endpoint_id, ?peer, "Received peer information from Mdns");
 
-            let endpoint_id = match PublicKey::from_str(endpoint_id) {
-                Ok(endpoint_id) => endpoint_id,
-                Err(e) => {
-                    warn!(
-                        endpoint_id,
-                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
-                    );
-                    return;
-                }
-            };
-            let message = if peer.is_expiry() {
-                Message::Expired(endpoint_id)
-            } else {
-                Message::Discovered(peer_to_discovery_item(peer, &endpoint_id))
-            };
             let sender = sender.clone();
+            let endpoint_id = endpoint_id.to_string();
+            let peer = peer.clone();
             spawn_rt.spawn(async move {
-                sender.send(message).await.ok();
+                sender
+                    .send(Message::Discovered(endpoint_id, peer))
+                    .await
+                    .ok();
             });
         };
         let endpoint_id_str = data_encoding::BASE32_NOPAD
@@ -659,46 +653,7 @@ impl AddressLookup for MdnsAddressLookup {
 
 #[cfg(test)]
 mod tests {
-    use n0_future::StreamExt;
-
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn completed_resolution_timeouts_are_reaped() {
-        let local = iroh_base::SecretKey::from_bytes(&[7; 32]).public();
-        let remote = iroh_base::SecretKey::from_bytes(&[8; 32]).public();
-        let lookup = MdnsAddressLookup::builder()
-            .advertise(false)
-            .build(local)
-            .unwrap();
-        for _ in 0..64 {
-            let (sender, _receiver) = mpsc::channel(20);
-            lookup
-                .sender
-                .send(Message::Resolve(remote, sender))
-                .await
-                .unwrap();
-        }
-        async fn timeout_count(lookup: &MdnsAddressLookup) -> usize {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            lookup
-                .sender
-                .send(Message::TimeoutCount(sender))
-                .await
-                .unwrap();
-            receiver.await.unwrap()
-        }
-        assert_eq!(timeout_count(&lookup).await, 64);
-        tokio::time::advance(MIN_LOOKUP_DURATION).await;
-        // Querying the actor also lets it process timeout messages and completed tasks.
-        for _ in 0..256 {
-            if timeout_count(&lookup).await == 0 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(timeout_count(&lookup).await, 0);
-    }
 
     #[test]
     fn refreshes_are_quiet_and_changed_addresses_replace_the_cache() {
@@ -783,150 +738,6 @@ mod tests {
             lookup_duration(Duration::from_secs(60)),
             Duration::from_secs(77)
         );
-    }
-
-    // These tests send sightings to the actor themselves, so they use no multicast. Each
-    // lookup has its own service name, so no other peer reaches it.
-
-    fn quiet_lookup(service_name: &str) -> MdnsAddressLookup {
-        MdnsAddressLookup::builder()
-            .advertise(false)
-            .service_name(service_name)
-            .build(iroh_base::SecretKey::from_bytes(&[1; 32]).public())
-            .unwrap()
-    }
-
-    fn sighting(seed: u8) -> AddressLookupItem {
-        let id = iroh_base::SecretKey::from_bytes(&[seed; 32]).public();
-        let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
-            ([192, 168, 1, seed], 1234).into(),
-        )]);
-        AddressLookupItem::new(EndpointInfo::from_parts(id, data), NAME, None)
-    }
-
-    async fn see(lookup: &MdnsAddressLookup, item: &AddressLookupItem) {
-        lookup
-            .sender
-            .send(Message::Discovered(item.clone()))
-            .await
-            .unwrap();
-    }
-
-    async fn discovered_id(
-        events: &mut (impl n0_future::Stream<Item = DiscoveryEvent> + Unpin),
-    ) -> EndpointId {
-        match time::timeout(Duration::from_secs(2), events.next()).await {
-            Ok(Some(DiscoveryEvent::Discovered { endpoint_info, .. })) => endpoint_info.endpoint_id,
-            other => panic!("no discovery: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_late_subscriber_gets_a_known_peer() {
-        let lookup = quiet_lookup("late-subscriber");
-        let peer = sighting(2);
-        let mut early = lookup.subscribe().await;
-        see(&lookup, &peer).await;
-        assert_eq!(discovered_id(&mut early).await, peer.endpoint_id());
-
-        let mut late = lookup.subscribe().await;
-        see(&lookup, &peer).await;
-        assert_eq!(discovered_id(&mut late).await, peer.endpoint_id());
-    }
-
-    #[tokio::test]
-    async fn an_event_that_a_full_subscriber_dropped_comes_again() {
-        let lookup = quiet_lookup("full-subscriber");
-        let mut events = lookup.subscribe().await;
-        // The channel of a subscriber holds 20 events, so the 21st is dropped.
-        let peers: Vec<_> = (2..23).map(sighting).collect();
-        for peer in &peers {
-            see(&lookup, peer).await;
-        }
-        // A resolve of a known peer is answered after all the sightings above.
-        let mut barrier = lookup.resolve(peers[0].endpoint_id()).unwrap();
-        barrier.next().await.unwrap().unwrap();
-
-        for peer in &peers[..20] {
-            assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
-        }
-        see(&lookup, &peers[20]).await;
-        assert_eq!(discovered_id(&mut events).await, peers[20].endpoint_id());
-    }
-
-    #[tokio::test]
-    async fn a_peer_first_seen_for_a_resolve_still_reaches_the_subscriber() {
-        let lookup = quiet_lookup("pending-resolve");
-        let peer = sighting(2);
-        let mut events = lookup.subscribe().await;
-        let (sender, mut resolved) = mpsc::channel(20);
-        lookup
-            .sender
-            .send(Message::Resolve(peer.endpoint_id(), sender))
-            .await
-            .unwrap();
-        see(&lookup, &peer).await;
-        let first = resolved.recv().await.unwrap().unwrap();
-        assert_eq!(first.endpoint_id(), peer.endpoint_id());
-
-        // The end of the first resolve of a lookup, which has the id 1.
-        lookup
-            .sender
-            .send(Message::Timeout(peer.endpoint_id(), 1))
-            .await
-            .unwrap();
-        see(&lookup, &peer).await;
-        assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
-    }
-
-    #[tokio::test]
-    async fn a_resolve_that_nobody_reads_does_not_stop_the_actor() {
-        let lookup = quiet_lookup("unread-resolve");
-        let peer = sighting(2);
-        let _unread = {
-            let (sender, receiver) = mpsc::channel(20);
-            lookup
-                .sender
-                .send(Message::Resolve(peer.endpoint_id(), sender))
-                .await
-                .unwrap();
-            receiver
-        };
-        // The channel of a resolve holds 20 items.
-        for _ in 0..25 {
-            see(&lookup, &peer).await;
-        }
-        let mut second = lookup.resolve(peer.endpoint_id()).unwrap();
-        let item = time::timeout(Duration::from_secs(2), second.next())
-            .await
-            .expect("the actor does not answer a second resolve")
-            .unwrap()
-            .unwrap();
-        assert_eq!(item.endpoint_id(), peer.endpoint_id());
-    }
-
-    #[tokio::test]
-    #[n0_tracing_test::traced_test]
-    async fn a_full_subscriber_is_not_a_warning() {
-        let lookup = quiet_lookup("full-subscriber-log");
-        let peer = sighting(2);
-        let _unread = lookup.subscribe().await;
-        for _ in 0..25 {
-            see(&lookup, &peer).await;
-        }
-        let mut barrier = lookup.resolve(peer.endpoint_id()).unwrap();
-        barrier.next().await.unwrap().unwrap();
-        logs_assert(|lines: &[&str]| {
-            let blocked: Vec<_> = lines
-                .iter()
-                .filter(|line| line.contains("mdns subscriber is blocked"))
-                .collect();
-            assert!(!blocked.is_empty(), "no event was dropped");
-            match blocked.iter().any(|line| line.contains("WARN")) {
-                true => Err(format!("a warning for a dropped event: {blocked:?}")),
-                false => Ok(()),
-            }
-        });
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent

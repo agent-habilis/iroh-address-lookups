@@ -23,10 +23,7 @@ use n0_future::{
     task::{self, AbortOnDropHandle},
     time::{self, Duration},
 };
-use n0_mainline::{
-    Dht, DhtBuilder, MutableItem,
-    errors::{PutMutableError, PutQueryError},
-};
+use n0_mainline::{Dht, DhtBuilder, MutableItem};
 // DEFAULT_PKARR_TTL is private to iroh's pkarr module; redefine it here.
 const DEFAULT_PKARR_TTL: u32 = 30;
 
@@ -36,33 +33,12 @@ const DEFAULT_PKARR_TTL: u32 = 30;
 /// published immediately.
 const REPUBLISH_DELAY: Duration = Duration::from_secs(60 * 60);
 
-/// Delay before a publish tries again after an attempt that failed: the DHT is not ready, or the
-/// put found no node to take the record.
-///
-/// It is short, because a DHT that answers a few seconds later holds no record until the next
-/// attempt, and the republish delay is an hour. A put that succeeded waits the republish delay.
-///
-/// No local event says that a remote node came up, so a fixed delay is the model here. While the
-/// network is away, the node probes or puts once in this delay, with no end and no backoff. That is
-/// the cost, and it is on purpose.
-const PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(5);
-
 /// Debounce delay before starting a publish loop.
 ///
 /// Rapid endpoint updates can trigger repeated `publish` calls in quick succession.
 /// We delay loop start a little so earlier tasks get replaced and only the latest
 /// endpoint data is published.
 const PUBLISH_DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
-
-/// The delay before the next put after a put that failed, or `None` when no put can follow.
-fn delay_after_failed_put(error: &PutMutableError, republish_delay: Duration) -> Option<Duration> {
-    match error {
-        PutMutableError::Query(PutQueryError::Shutdown) => None,
-        // The same sequence number can never win, so a soon put has no use.
-        PutMutableError::Concurrency(_) => Some(republish_delay),
-        PutMutableError::Query(_) => Some(PUBLISH_RETRY_DELAY),
-    }
-}
 
 /// Convert a [`SignedPacket`] to a mainline [`MutableItem`].
 fn signed_packet_to_mutable_item(packet: &SignedPacket) -> MutableItem {
@@ -296,17 +272,12 @@ impl DhtAddressLookup {
             return;
         };
         if info.routing_table_size() == 0 {
-            // No put before the DHT is ready: a put with an empty routing table finds no node.
-            loop {
-                let Ok(bootstrapped) = this.0.dht.bootstrapped().await else {
-                    tracing::error!("dht bootstrap probe failed; stopping publish task");
-                    return;
-                };
-                if bootstrapped {
-                    break;
-                }
-                tracing::warn!("dht bootstrap probe returned not ready; trying again");
-                time::sleep(PUBLISH_RETRY_DELAY).await;
+            let Ok(bootstrapped) = this.0.dht.bootstrapped().await else {
+                tracing::error!("dht bootstrap probe failed; stopping publish task");
+                return;
+            };
+            if !bootstrapped {
+                tracing::warn!("dht bootstrap probe returned not ready");
             }
         } else {
             // Coalesce bursts of updates: publish() replaces the previous task, so a short
@@ -320,32 +291,23 @@ impl DhtAddressLookup {
             time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
         }
 
-        let mut failing = false;
         loop {
             let res = this.0.dht.put_mutable(item.clone(), None).await;
-            let delay = match res {
+            match res {
                 Ok(_) => {
                     tracing::debug!("pkarr publish success. published under {z32}");
-                    failing = false;
-                    this.0.republish_delay
                 }
                 Err(e) => {
+                    // we could do a smaller delay here, but in general DHT publish
+                    // not working is due to a network issue, and if the network changes
+                    // the task will be restarted anyway.
+                    //
                     // Being unable to publish to the DHT is something that is expected
                     // to happen from time to time, so this does not warrant a error log.
-                    let Some(delay) = delay_after_failed_put(&e, this.0.republish_delay) else {
-                        tracing::error!("dht has shut down; stopping publish task");
-                        return;
-                    };
-                    if failing {
-                        tracing::debug!("pkarr publish error: {}", e);
-                    } else {
-                        tracing::warn!("pkarr publish error: {}", e);
-                    }
-                    failing = true;
-                    delay
+                    tracing::warn!("pkarr publish error: {}", e);
                 }
-            };
-            time::sleep(delay).await;
+            }
+            time::sleep(this.0.republish_delay).await;
         }
     }
 }
@@ -400,121 +362,11 @@ mod tests {
 
     use iroh_base::{RelayUrl, TransportAddr};
     use n0_error::{Result, StdResultExt};
-    use n0_mainline::{Dht, Mode, Testnet, errors::ConcurrencyError};
+    use n0_mainline::Testnet;
     use n0_tracing_test::traced_test;
     use url::Url;
 
     use super::*;
-
-    async fn assert_record_appears(reader: &DhtAddressLookup, id: EndpointId, url: &RelayUrl) {
-        tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let items = reader.resolve(id).unwrap().collect::<Vec<_>>().await;
-                if items
-                    .into_iter()
-                    .flatten()
-                    .any(|item| item.relay_urls().any(|found| found == url))
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the record was not put again after the nodes appeared");
-    }
-
-    #[test]
-    fn an_error_that_can_pass_is_put_again_soon() {
-        for error in [PutQueryError::NoClosestNodes, PutQueryError::Timeout] {
-            let delay = delay_after_failed_put(&PutMutableError::Query(error), REPUBLISH_DELAY);
-            assert_eq!(delay, Some(PUBLISH_RETRY_DELAY));
-        }
-    }
-
-    #[test]
-    fn a_dht_that_has_shut_down_ends_the_publish() {
-        let error = PutMutableError::Query(PutQueryError::Shutdown);
-        assert_eq!(delay_after_failed_put(&error, REPUBLISH_DELAY), None);
-    }
-
-    #[test]
-    fn a_put_that_lost_to_another_write_waits_the_republish_delay() {
-        for error in [ConcurrencyError::NotMostRecent, ConcurrencyError::CasFailed] {
-            let delay =
-                delay_after_failed_put(&PutMutableError::Concurrency(error), REPUBLISH_DELAY);
-            assert_eq!(delay, Some(REPUBLISH_DELAY));
-        }
-    }
-
-    /// **One outage gives one warning.** The put is tried again every few seconds, so a warning
-    /// for each try would fill the log. A success ends the outage, and the next one warns again.
-    #[tokio::test]
-    #[traced_test]
-    async fn a_put_that_keeps_failing_warns_once_until_it_succeeds() -> Result {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").anyerr()?;
-        let port = socket.local_addr().anyerr()?.port();
-        drop(socket);
-        let bootstrap = [format!("127.0.0.1:{port}")];
-        let start_node = || {
-            Dht::builder()
-                .mode(Mode::Server)
-                .no_bootstrap()
-                .port(port)
-                .build()
-        };
-        let node = start_node().anyerr()?;
-        let mut dht_builder = DhtBuilder::default();
-        dht_builder.bootstrap(&bootstrap);
-        let address_lookup = DhtAddressLookup::builder()
-            .secret_key(SecretKey::generate())
-            .dht_builder(dht_builder)
-            .republish_delay(Duration::from_secs(1))
-            .addr_filter(AddrFilter::unfiltered())
-            .build()?;
-        address_lookup.0.dht.bootstrapped().await.anyerr()?;
-
-        let count = |level: &'static str, text: &'static str| {
-            let found = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let out = found.clone();
-            logs_assert(move |lines: &[&str]| {
-                let matches = lines
-                    .iter()
-                    .filter(|line| line.contains(level) && line.contains(text))
-                    .count();
-                out.store(matches, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            });
-            found.load(std::sync::atomic::Ordering::Relaxed)
-        };
-        macro_rules! wait_for {
-            ($condition:expr) => {
-                tokio::time::timeout(Duration::from_secs(40), async {
-                    while !$condition {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                })
-                .await
-                .expect(stringify!($condition))
-            };
-        }
-        let failures = || count("", "pkarr publish error");
-        let successes = || count("", "pkarr publish success");
-
-        drop(node);
-        let relay_url: RelayUrl = Url::parse("https://example.com").anyerr()?.into();
-        address_lookup.publish(&EndpointData::from_iter([TransportAddr::Relay(relay_url)]));
-        wait_for!(failures() >= 2);
-        assert_eq!(count("WARN", "pkarr publish error"), 1);
-
-        let node = start_node().anyerr()?;
-        wait_for!(successes() >= 1);
-        drop(node);
-        let before = failures();
-        wait_for!(failures() >= before + 2);
-        assert_eq!(count("WARN", "pkarr publish error"), 2);
-        Ok(())
-    }
 
     #[tokio::test]
     #[ignore = "flaky"]
@@ -557,124 +409,6 @@ mod tests {
         })
         .await
         .expect("timeout, relay_url not found on DHT");
-        Ok(())
-    }
-
-    /// **A record that no node took at the first put is put again when nodes appear.** A publish
-    /// that found no node to take its record waited the whole republish delay (one hour) before
-    /// its next put, so a DHT that answered a few seconds later still held no record for an hour.
-    /// Here the bootstrap address answers nobody at first, and the nodes come after the first
-    /// attempts.
-    #[tokio::test]
-    #[traced_test]
-    async fn a_publish_that_finds_no_node_is_put_again_when_the_nodes_appear() -> Result {
-        let secret = SecretKey::generate();
-        // The port of the first node of the testnet that comes later: nothing listens on it yet.
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").anyerr()?;
-        let port = socket.local_addr().anyerr()?.port();
-        drop(socket);
-        let bootstrap = [format!("127.0.0.1:{port}")];
-        let mut dht_builder = DhtBuilder::default();
-        dht_builder.bootstrap(&bootstrap);
-        let address_lookup = DhtAddressLookup::builder()
-            .secret_key(secret.clone())
-            .dht_builder(dht_builder)
-            .addr_filter(AddrFilter::unfiltered())
-            .build()?;
-        let relay_url: RelayUrl = Url::parse("https://example.com").anyerr()?.into();
-        let data = EndpointData::from_iter([TransportAddr::Relay(relay_url.clone())]);
-        address_lookup.publish(&data);
-
-        // The first attempts find no node to ask.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut first_builder = Dht::builder();
-        let first = first_builder
-            .mode(Mode::Server)
-            .no_bootstrap()
-            .port(port)
-            .build()
-            .anyerr()?;
-        let mut nodes = vec![first];
-        for _ in 0..2 {
-            let node = Dht::builder()
-                .mode(Mode::Server)
-                .bootstrap(&bootstrap)
-                .build()
-                .anyerr()?;
-            nodes.push(node);
-        }
-        for node in &nodes {
-            node.bootstrapped().await.anyerr()?;
-        }
-
-        // The record is read through a second DHT that publishes nothing and knows only the
-        // nodes: the publisher can answer from its own put that is still in flight, which would
-        // pass with no remote node holding the record.
-        let mut reader_builder = DhtBuilder::default();
-        reader_builder.bootstrap(&bootstrap);
-        let reader = DhtAddressLookup::builder()
-            .dht_builder(reader_builder)
-            .build()?;
-        assert_record_appears(&reader, secret.public(), &relay_url).await;
-        Ok(())
-    }
-
-    /// **A put that fails on a ready DHT is tried again soon.** The publisher knows one node, so it
-    /// puts at once; the node is gone at that moment and comes back a few seconds later.
-    #[tokio::test]
-    #[traced_test]
-    async fn a_failed_put_is_tried_again_when_the_node_is_back() -> Result {
-        let secret = SecretKey::generate();
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").anyerr()?;
-        let port = socket.local_addr().anyerr()?.port();
-        drop(socket);
-        let bootstrap = [format!("127.0.0.1:{port}")];
-        let start_node = || {
-            Dht::builder()
-                .mode(Mode::Server)
-                .no_bootstrap()
-                .port(port)
-                .build()
-        };
-        let node = start_node().anyerr()?;
-        let mut dht_builder = DhtBuilder::default();
-        dht_builder.bootstrap(&bootstrap);
-        let address_lookup = DhtAddressLookup::builder()
-            .secret_key(secret.clone())
-            .dht_builder(dht_builder)
-            .addr_filter(AddrFilter::unfiltered())
-            .build()?;
-        address_lookup.0.dht.bootstrapped().await.anyerr()?;
-        assert_ne!(
-            address_lookup
-                .0
-                .dht
-                .info()
-                .await
-                .anyerr()?
-                .routing_table_size(),
-            0
-        );
-        drop(node);
-
-        let relay_url: RelayUrl = Url::parse("https://example.com").anyerr()?.into();
-        let data = EndpointData::from_iter([TransportAddr::Relay(relay_url.clone())]);
-        address_lookup.publish(&data);
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !logs_contain("pkarr publish error") {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the first put did not fail");
-        let _node = start_node().anyerr()?;
-
-        let mut reader_builder = DhtBuilder::default();
-        reader_builder.bootstrap(&bootstrap);
-        let reader = DhtAddressLookup::builder()
-            .dht_builder(reader_builder)
-            .build()?;
-        assert_record_appears(&reader, secret.public(), &relay_url).await;
         Ok(())
     }
 }
