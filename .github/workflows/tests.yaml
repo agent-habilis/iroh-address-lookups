@@ -47,16 +47,18 @@ jobs:
             os: ubuntu-latest
             release-os: linux
             release-arch: amd64
-            runner: [self-hosted, linux, X64]
+            runner: ubuntu-latest
           - name: macOS-arm-latest
             os: macOS-latest
             release-os: darwin
             release-arch: aarch64
-            runner: [self-hosted, macOS, ARM64]
+            runner: macos-latest
+            # GitHub-hosted macOS runners cannot send multicast ("No route to
+            # host"), so these mdns tests can only time out there.
+            test-filter: "not test(/::run_in_isolation::(mdns_publish_expire|mdns_publish_relay_url|mdns_publish_resolve|mdns_subscribe|non_advertising_endpoint_not_discovered|test_service_names)$/)"
     env:
-      # Using self-hosted runners so use local cache for sccache and
-      # not SCCACHE_GHA_ENABLED.
       RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
     steps:
     - name: Checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,7 +125,7 @@ jobs:
     - name: run tests
       run: |
         mkdir -p output
-        cargo nextest run --locked --workspace $FEATURES --lib --bins --tests --profile ci --run-ignored "$RUN_IGNORED" --no-fail-fast --message-format "$MSG_FORMAT" > "output/$OUT_NAME.json"
+        cargo nextest run --locked --workspace $FEATURES --lib --bins --tests ${TEST_FILTER:+-E "$TEST_FILTER"} --profile ci --run-ignored "$RUN_IGNORED" --no-fail-fast --message-format "$MSG_FORMAT" > "output/$OUT_NAME.json"
       env:
         RUST_LOG: ${{ runner.debug && 'TRACE' || 'DEBUG'}}
         NEXTEST_EXPERIMENTAL_LIBTEST_JSON: 1
@@ -131,6 +133,7 @@ jobs:
         RUN_IGNORED: ${{ inputs.flaky && 'all' || 'default' }}
         MSG_FORMAT: ${{ inputs.flaky && 'libtest-json' || 'human' }}
         OUT_NAME: ${{ matrix.name }}_${{ matrix.features }}_${{ matrix.rust }}
+        TEST_FILTER: ${{ matrix.test-filter }}
 
     - name: upload results
       if: ${{ failure() && inputs.flaky }}
@@ -166,7 +169,7 @@ jobs:
         include:
           - name: windows-latest
             os: windows
-            runner: [self-hosted, windows, x64]
+            runner: windows-latest
     env:
       # Using self-hosted runners so use local cache for sccache and
       # not SCCACHE_GHA_ENABLED.
