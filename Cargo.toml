@@ -36,4 +36,4 @@ missing_debug_implementations = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(iroh_docsrs)", "cfg(skip_patchbay)"] }
 
 [workspace.lints.clippy]
-unused_async = "warn"
+unused-async = "warn"
