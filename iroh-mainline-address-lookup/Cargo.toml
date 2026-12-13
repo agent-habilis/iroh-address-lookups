@@ -20,9 +20,9 @@ workspace = true
 
 [dependencies]
 derive_more = { version = "2.1", features = ["debug"] }
-iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9", default-features = false }
-iroh-base = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9", default-features = false, features = ["key", "relay"] }
-iroh-dns = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9" }
+iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b", default-features = false }
+iroh-base = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b", default-features = false, features = ["key", "relay"] }
+iroh-dns = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b" }
 n0-mainline = "0.7"
 n0-error = "1.0.0"
 n0-future = "0.3.2"
@@ -31,7 +31,7 @@ tracing = "0.1.44"
 url = "2.5.3"
 
 [dev-dependencies]
-iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9" }
+iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b" }
 clap = { version = "4", features = ["derive"] }
 n0-tracing-test = "0.3"
 tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }

@@ -22,8 +22,8 @@ workspace = true
 data-encoding = "2.10"
 derive_more = { version = "2.1", features = ["debug"] }
 futures-util = "0.3"
-iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9", default-features = false }
-iroh-base = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9", default-features = false, features = ["key"] }
+iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b", default-features = false }
+iroh-base = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b", default-features = false, features = ["key"] }
 n0-error = "1.0.0"
 n0-future = "0.3.2"
 n0-watcher = "1"
@@ -33,7 +33,7 @@ tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
-iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "bdcdaf5151135e40ff0f1a5160a0aad7da909fe9" }
+iroh = { version = "1.0.0", git = "https://github.com/agent-habilis/iroh", rev = "6b344c714e2478832db080a3487c8025f579808b" }
 n0-tracing-test = "0.3"
 rand = "0.10"
 rand_chacha = "0.10"

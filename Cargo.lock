@@ -1326,7 +1326,7 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "backon",
  "blake3",
@@ -1375,7 +1375,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1394,7 +1394,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1484,7 +1484,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "blake3",
  "bytes",
@@ -2017,8 +2017,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2039,8 +2038,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "aes-gcm",
  "bytes",
