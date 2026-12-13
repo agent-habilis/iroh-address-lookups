@@ -378,7 +378,7 @@ mod tests {
 
     use iroh_base::{RelayUrl, TransportAddr};
     use n0_error::{Result, StdResultExt};
-    use n0_mainline::{Dht, Testnet};
+    use n0_mainline::{Dht, Mode, Testnet};
     use n0_tracing_test::traced_test;
     use url::Url;
 
@@ -457,7 +457,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut first_builder = Dht::builder();
         let first = first_builder
-            .server_mode()
+            .mode(Mode::Server)
             .no_bootstrap()
             .port(port)
             .build()
@@ -465,7 +465,7 @@ mod tests {
         let mut nodes = vec![first];
         for _ in 0..2 {
             let node = Dht::builder()
-                .server_mode()
+                .mode(Mode::Server)
                 .bootstrap(&bootstrap)
                 .build()
                 .anyerr()?;
