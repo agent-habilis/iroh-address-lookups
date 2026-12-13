@@ -40,5 +40,4 @@ allow-git = [
     "https://github.com/agent-habilis/iroh",
     "https://github.com/agent-habilis/net-tools",
     "https://github.com/agent-habilis/noq",
-    "https://github.com/agent-habilis/swarm-discovery",
 ]
