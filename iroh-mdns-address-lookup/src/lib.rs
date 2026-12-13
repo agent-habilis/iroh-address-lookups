@@ -410,7 +410,9 @@ impl MdnsAddressLookup {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
                             resolved = true;
                             for sender in senders.values() {
-                                sender.send(Ok(item.clone())).await.ok();
+                                // A holder that does not read must not stop the actor. A full
+                                // channel loses this item, and the next sighting comes again.
+                                sender.try_send(Ok(item.clone())).ok();
                             }
                         }
 
@@ -875,6 +877,32 @@ mod tests {
             .unwrap();
         see(&lookup, &peer).await;
         assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
+    }
+
+    #[tokio::test]
+    async fn a_resolve_that_nobody_reads_does_not_stop_the_actor() {
+        let lookup = quiet_lookup("unread-resolve");
+        let peer = sighting(2);
+        let _unread = {
+            let (sender, receiver) = mpsc::channel(20);
+            lookup
+                .sender
+                .send(Message::Resolve(peer.endpoint_id(), sender))
+                .await
+                .unwrap();
+            receiver
+        };
+        // The channel of a resolve holds 20 items.
+        for _ in 0..25 {
+            see(&lookup, &peer).await;
+        }
+        let mut second = lookup.resolve(peer.endpoint_id()).unwrap();
+        let item = time::timeout(Duration::from_secs(2), second.next())
+            .await
+            .expect("the actor does not answer a second resolve")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.endpoint_id(), peer.endpoint_id());
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
