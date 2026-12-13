@@ -384,6 +384,24 @@ mod tests {
 
     use super::*;
 
+    async fn assert_record_appears(reader: &DhtAddressLookup, id: EndpointId, url: &RelayUrl) {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let items = reader.resolve(id).unwrap().collect::<Vec<_>>().await;
+                if items
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item.relay_urls().any(|found| found == url))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the record was not put again after the nodes appeared");
+    }
+
     #[tokio::test]
     #[ignore = "flaky"]
     #[traced_test]
@@ -483,25 +501,61 @@ mod tests {
         let reader = DhtAddressLookup::builder()
             .dht_builder(reader_builder)
             .build()?;
-        tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let mut found_relay_urls = BTreeSet::new();
-                let items = reader
-                    .resolve(secret.public())
-                    .unwrap()
-                    .collect::<Vec<_>>()
-                    .await;
-                for item in items.into_iter().flatten() {
-                    found_relay_urls.extend(item.relay_urls().cloned());
-                }
-                if found_relay_urls.contains(&relay_url) {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the record was not put again after the nodes appeared");
+        assert_record_appears(&reader, secret.public(), &relay_url).await;
+        Ok(())
+    }
+
+    /// **A put that fails on a ready DHT is tried again soon.** The publisher knows one node, so it
+    /// puts at once; the node is gone at that moment and comes back a few seconds later.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failed_put_is_tried_again_when_the_node_is_back() -> Result {
+        let secret = SecretKey::generate();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").anyerr()?;
+        let port = socket.local_addr().anyerr()?.port();
+        drop(socket);
+        let bootstrap = [format!("127.0.0.1:{port}")];
+        let start_node = || {
+            Dht::builder()
+                .mode(Mode::Server)
+                .no_bootstrap()
+                .port(port)
+                .build()
+        };
+        let node = start_node().anyerr()?;
+        let mut dht_builder = DhtBuilder::default();
+        dht_builder.bootstrap(&bootstrap);
+        let address_lookup = DhtAddressLookup::builder()
+            .secret_key(secret.clone())
+            .dht_builder(dht_builder)
+            .addr_filter(AddrFilter::unfiltered())
+            .build()?;
+        address_lookup.0.dht.bootstrapped().await.anyerr()?;
+        assert_ne!(
+            address_lookup
+                .0
+                .dht
+                .info()
+                .await
+                .anyerr()?
+                .routing_table_size(),
+            0
+        );
+        drop(node);
+
+        let relay_url: RelayUrl = Url::parse("https://example.com").anyerr()?.into();
+        let data = EndpointData::from_iter([TransportAddr::Relay(relay_url.clone())]);
+        address_lookup.publish(&data);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(logs_contain("pkarr publish error"));
+        let _node = start_node().anyerr()?;
+
+        let mut reader_builder = DhtBuilder::default();
+        reader_builder.bootstrap(&bootstrap);
+        let reader = DhtAddressLookup::builder()
+            .dht_builder(reader_builder)
+            .build()?;
+        assert_record_appears(&reader, secret.public(), &relay_url).await;
         Ok(())
     }
 }
