@@ -12,7 +12,9 @@
 > - `iroh-mdns-address-lookup` sends `Discovered` to the subscribers for every
 >   sighting of a peer. Upstream sends it only when the data of the peer changes,
 >   so a late subscriber, a full subscriber channel, or a pending resolve loses
->   the peer. A subscriber must expect repeats.
+>   the peer. A subscriber must expect repeats. A peer that a pending resolve
+>   waits for reaches the subscribers only after that resolve ends, at least
+>   10 s later.
 >
 > **Why the pins exist.** These 2 crates sit between
 > [`habilis-network`](https://github.com/agent-habilis/habilis-network) and iroh.
