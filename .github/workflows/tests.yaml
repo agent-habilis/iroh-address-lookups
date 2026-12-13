@@ -24,7 +24,12 @@ env:
   RUSTDOCFLAGS: -Dwarnings
   SCCACHE_CACHE_SIZE: "10G"
   CRATES_LIST: "iroh-mainline-address-lookup,iroh-mdns-address-lookup"
+  NEXTEST_VERSION: "0.9.80"
   IROH_FORCE_STAGING_RELAYS: "1"
+
+# Default to read-only. Jobs that need more grant it explicitly.
+permissions:
+  contents: read
 
 jobs:
   build_and_test_nix:
@@ -50,28 +55,29 @@ jobs:
             runner: macos-latest
             # GitHub-hosted macOS runners cannot send multicast ("No route to
             # host"), so these mdns tests can only time out there.
-            test-filter: "-E 'not test(/::run_in_isolation::(mdns_publish_expire|mdns_publish_relay_url|mdns_publish_resolve|mdns_subscribe|non_advertising_endpoint_not_discovered|test_service_names)$/)'"
+            test-filter: "not test(/::run_in_isolation::(mdns_publish_expire|mdns_publish_relay_url|mdns_publish_resolve|mdns_subscribe|non_advertising_endpoint_not_discovered|test_service_names)$/)"
     env:
       RUSTC_WRAPPER: "sccache"
       SCCACHE_GHA_ENABLED: "on"
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        persist-credentials: false
         ref: ${{ inputs.git-ref }}
 
     - name: Install ${{ matrix.rust }} rust
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
       with:
         toolchain: ${{ matrix.rust }}
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
       with:
-        tool: nextest@0.9.80
+        tool: nextest@${{ env.NEXTEST_VERSION }}
 
     - name: Install sccache
-      uses: mozilla-actions/sccache-action@v0.0.9
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
     - name: Select features
       run: |
@@ -100,34 +106,38 @@ jobs:
           else
             targets="--lib --bins"
           fi
-          echo cargo check -p $i $FEATURES $targets
-          cargo check -p $i $FEATURES $targets
+          echo cargo check --locked -p $i $FEATURES $targets
+          cargo check --locked -p $i $FEATURES $targets
         done
       env:
         RUST_LOG: ${{ runner.debug && 'TRACE' || 'DEBUG'}}
 
     - name: build tests
       run: |
-        cargo nextest run --workspace ${{ env.FEATURES }} --lib --bins --tests --no-run
+        cargo nextest run --locked --workspace $FEATURES --lib --bins --tests --no-run
 
     - name: list ignored tests
       run: |
-        cargo nextest list --workspace ${{ env.FEATURES }} --lib --bins --tests --run-ignored ignored-only
+        cargo nextest list --locked --workspace $FEATURES --lib --bins --tests --run-ignored ignored-only
       env:
         NEXTEST_NO_TESTS: "pass"
 
     - name: run tests
       run: |
         mkdir -p output
-        cargo nextest run --workspace ${{ env.FEATURES }} --lib --bins --tests ${{ matrix.test-filter }} --profile ci --run-ignored ${{ inputs.flaky && 'all' || 'default' }} --no-fail-fast --message-format ${{ inputs.flaky && 'libtest-json' || 'human' }} > output/${{ matrix.name }}_${{ matrix.features }}_${{ matrix.rust }}.json
+        cargo nextest run --locked --workspace $FEATURES --lib --bins --tests ${TEST_FILTER:+-E "$TEST_FILTER"} --profile ci --run-ignored "$RUN_IGNORED" --no-fail-fast --message-format "$MSG_FORMAT" > "output/$OUT_NAME.json"
       env:
         RUST_LOG: ${{ runner.debug && 'TRACE' || 'DEBUG'}}
         NEXTEST_EXPERIMENTAL_LIBTEST_JSON: 1
         NEXTEST_NO_TESTS: "pass"
+        RUN_IGNORED: ${{ inputs.flaky && 'all' || 'default' }}
+        MSG_FORMAT: ${{ inputs.flaky && 'libtest-json' || 'human' }}
+        OUT_NAME: ${{ matrix.name }}_${{ matrix.features }}_${{ matrix.rust }}
+        TEST_FILTER: ${{ matrix.test-filter }}
 
     - name: upload results
       if: ${{ failure() && inputs.flaky }}
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: libtest_run_${{ github.run_number }}-${{ github.run_attempt }}-${{ matrix.name }}_${{ matrix.features }}_${{ matrix.rust }}.json
         path: output
@@ -142,9 +152,11 @@ jobs:
         else
             export RUST_LOG=DEBUG
         fi
-        cargo test --workspace --all-features --doc
+        cargo test --locked --workspace --all-features --doc
 
   minimal-crates:
+    # Ephemeral only: this job resolves versions the lockfile has never seen
+    # and runs their build scripts.
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -162,9 +174,17 @@ jobs:
             release-arch: aarch64
             runner: macos-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: nightly
       - name: cargo check
+        # No --locked: re-resolving is the point, so -Z min-publish-age guards
+        # the versions the lockfile has never seen.
         run: |
           rm -f Cargo.lock
-          cargo +nightly check -Z direct-minimal-versions --workspace --all-features --lib --bins
+          cargo +nightly check -Z direct-minimal-versions -Z min-publish-age \
+            --config 'registry.global-min-publish-age="3 days"' \
+            --workspace --all-features --lib --bins
