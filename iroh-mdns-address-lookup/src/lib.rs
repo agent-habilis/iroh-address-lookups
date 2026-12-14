@@ -54,10 +54,10 @@
 //! [`AddrFilter`]: iroh::address_lookup::AddrFilter
 //! [`RelayUrl`]: iroh_base::RelayUrl
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use iroh::{
@@ -76,7 +76,7 @@ use n0_future::{
 };
 use n0_watcher::{Watchable, Watcher as _};
 use swarm_discovery::{Discoverer, DropGuard, IpClass, Peer};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::{Notify, mpsc};
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 
 /// The n0 local service name.
@@ -123,38 +123,126 @@ enum Message {
     TimeoutCount(tokio::sync::oneshot::Sender<usize>),
 }
 
+/// The events that a subscriber did not take yet: the last one of each peer.
+///
+/// A slow subscriber loses no event, and the size stays near the number of peers. A lost
+/// [`DiscoveryEvent::Expired`] would keep a gone peer for the subscriber for good.
+#[derive(Debug, Default)]
+struct Mailbox {
+    order: VecDeque<EndpointId>,
+    events: HashMap<EndpointId, DiscoveryEvent>,
+    /// The peers that the subscriber took as discovered, and not as expired since.
+    told: HashSet<EndpointId>,
+}
+
+impl Mailbox {
+    fn put(&mut self, event: DiscoveryEvent) {
+        let id = match &event {
+            DiscoveryEvent::Discovered { endpoint_info, .. } => endpoint_info.endpoint_id,
+            DiscoveryEvent::Expired { endpoint_id } => *endpoint_id,
+        };
+        // The expiry of a peer that the subscriber never heard of says nothing.
+        if matches!(event, DiscoveryEvent::Expired { .. }) && !self.told.contains(&id) {
+            if self.events.remove(&id).is_some() {
+                self.order.retain(|queued| *queued != id);
+            }
+            return;
+        }
+        if self.events.insert(id, event).is_none() {
+            self.order.push_back(id);
+        }
+    }
+
+    fn take(&mut self) -> Option<DiscoveryEvent> {
+        let id = self.order.pop_front()?;
+        let event = self.events.remove(&id)?;
+        match event {
+            DiscoveryEvent::Discovered { .. } => self.told.insert(id),
+            DiscoveryEvent::Expired { .. } => self.told.remove(&id),
+        };
+        Some(event)
+    }
+}
+
+/// One subscriber: a task moves its mailbox into its channel.
+#[derive(Debug)]
+struct Subscriber {
+    mailbox: Arc<Mutex<Mailbox>>,
+    changed: Arc<Notify>,
+    forward: AbortOnDropHandle<()>,
+}
+
+impl Subscriber {
+    fn new(
+        sender: mpsc::Sender<DiscoveryEvent>,
+        known: impl IntoIterator<Item = DiscoveryEvent>,
+    ) -> Self {
+        let mut first = Mailbox::default();
+        for event in known {
+            first.put(event);
+        }
+        let mailbox = Arc::new(Mutex::new(first));
+        let changed = Arc::new(Notify::new());
+        let (queued, wake) = (mailbox.clone(), changed.clone());
+        let forward = task::spawn(async move {
+            loop {
+                // An event stays in the mailbox, where a newer one replaces it, until the
+                // channel has room.
+                let Ok(room) = sender.reserve().await else {
+                    return;
+                };
+                let event = queued.lock().expect("poisoned").take();
+                match event {
+                    Some(event) => room.send(event),
+                    None => {
+                        drop(room);
+                        tokio::select! {
+                            _ = wake.notified() => {}
+                            _ = sender.closed() => return,
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            mailbox,
+            changed,
+            forward: AbortOnDropHandle::new(forward),
+        }
+    }
+}
+
 /// Manages the list of subscribers that are subscribed to this Address Lookup.
 #[derive(Debug)]
-struct Subscribers(Vec<mpsc::Sender<DiscoveryEvent>>);
+struct Subscribers(Vec<Subscriber>);
 
 impl Subscribers {
     fn new() -> Self {
         Self(vec![])
     }
 
-    /// Add the subscriber to the list of subscribers.
-    fn push(&mut self, subscriber: mpsc::Sender<DiscoveryEvent>) {
-        self.0.push(subscriber);
+    /// Add the subscriber to the list of subscribers. It starts with the peers that are known.
+    fn push(
+        &mut self,
+        subscriber: mpsc::Sender<DiscoveryEvent>,
+        known: impl IntoIterator<Item = DiscoveryEvent>,
+    ) {
+        self.0.push(Subscriber::new(subscriber, known));
     }
 
-    /// Sends the `endpoint_id` and `item` to each subscriber.
+    /// Sends the event to each subscriber.
     ///
     /// Cleans up any subscribers that have been dropped.
     fn send(&mut self, item: DiscoveryEvent) {
-        let mut clean_up = vec![];
-        for (i, subscriber) in self.0.iter().enumerate() {
-            // assume subscriber was dropped
-            if let Err(err) = subscriber.try_send(item.clone()) {
-                match err {
-                    TrySendError::Full(_) => {
-                        warn!(?item, idx = i, "mdns subscriber is blocked, dropping item")
-                    }
-                    TrySendError::Closed(_) => clean_up.push(i),
-                }
-            }
-        }
-        for i in clean_up.into_iter().rev() {
-            self.0.swap_remove(i);
+        self.0
+            .retain(|subscriber| !subscriber.forward.is_finished());
+        for subscriber in &self.0 {
+            subscriber
+                .mailbox
+                .lock()
+                .expect("poisoned")
+                .put(item.clone());
+            subscriber.changed.notify_one();
         }
     }
 }
@@ -461,16 +549,14 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
-                        for item in endpoint_addrs.values() {
-                            // A full channel loses the rest of the known peers.
-                            subscriber
-                                .try_send(DiscoveryEvent::Discovered {
+                        let known =
+                            endpoint_addrs
+                                .values()
+                                .map(|item| DiscoveryEvent::Discovered {
                                     endpoint_info: item.endpoint_info().clone(),
                                     last_updated: item.last_updated(),
-                                })
-                                .ok();
-                        }
-                        subscribers.push(subscriber);
+                                });
+                        subscribers.push(subscriber, known);
                     }
                 }
             }
@@ -888,6 +974,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_subscriber_loses_no_discovery() {
+        let lookup = quiet_lookup("full-subscriber");
+        let mut events = lookup.subscribe().await;
+        // The channel of a subscriber holds 20 events, so the 21st is dropped.
+        let peers: Vec<_> = (2..23).map(sighting).collect();
+        for peer in &peers {
+            see(&lookup, peer).await;
+        }
+        // A resolve of a known peer is answered after all the sightings above.
+        let mut barrier = lookup.resolve(peers[0].endpoint_id()).unwrap();
+        barrier.next().await.unwrap().unwrap();
+
+        for peer in &peers[..20] {
+            assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
+        }
+        assert_eq!(discovered_id(&mut events).await, peers[20].endpoint_id());
+    }
+
+    #[tokio::test]
     async fn a_peer_first_seen_for_a_resolve_still_reaches_the_subscriber() {
         let lookup = quiet_lookup("pending-resolve");
         let peer = sighting(2);
@@ -902,6 +1007,59 @@ mod tests {
         let first = resolved.recv().await.unwrap().unwrap();
         assert_eq!(first.endpoint_id(), peer.endpoint_id());
         assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
+    }
+
+    /// An expiry that finds the channel of a subscriber full still arrives. 21 peers are one
+    /// more than the channel holds. The test reads what the channel holds, then sends a new
+    /// peer as the end mark: it arrives after every event before it.
+    #[tokio::test]
+    #[n0_tracing_test::traced_test]
+    async fn a_full_subscriber_loses_no_expiry_and_gets_no_warning() {
+        let lookup = quiet_lookup("full-subscriber-expiry");
+        let mut events = lookup.subscribe().await;
+        let peers: Vec<_> = (2..23).map(sighting).collect();
+        for peer in &peers {
+            see(&lookup, peer).await;
+        }
+        let gone = peers[0].endpoint_id();
+        lookup.sender.send(Message::Expired(gone)).await.unwrap();
+        // A resolve of a known peer is answered after all the messages above.
+        let mut barrier = lookup.resolve(peers[1].endpoint_id()).unwrap();
+        barrier.next().await.unwrap().unwrap();
+
+        let mut present = BTreeSet::new();
+        let mut apply = |event| match event {
+            Some(DiscoveryEvent::Discovered { endpoint_info, .. }) => {
+                present.insert(endpoint_info.endpoint_id);
+                Some(endpoint_info.endpoint_id)
+            }
+            Some(DiscoveryEvent::Expired { endpoint_id }) => {
+                present.remove(&endpoint_id);
+                None
+            }
+            None => panic!("the stream ended"),
+        };
+        for _ in 0..20 {
+            apply(events.next().await);
+        }
+        let end = sighting(99);
+        see(&lookup, &end).await;
+        time::timeout(Duration::from_secs(10), async {
+            while apply(events.next().await) != Some(end.endpoint_id()) {}
+        })
+        .await
+        .expect("the end mark did not arrive");
+        assert!(!present.contains(&gone), "the gone peer stays present");
+        assert_eq!(present.len(), 21);
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .find(|line| line.contains("WARN") && line.contains("subscriber"))
+            {
+                Some(line) => Err(format!("a warning for a slow subscriber: {line}")),
+                None => Ok(()),
+            }
+        });
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
