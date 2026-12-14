@@ -403,7 +403,9 @@ impl MdnsAddressLookup {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
                             resolved = true;
                             for sender in senders.values() {
-                                sender.send(Ok(item.clone())).await.ok();
+                                // A holder that does not read must not stop the actor. A full
+                                // channel loses this item, and the next sighting comes again.
+                                sender.try_send(Ok(item.clone())).ok();
                             }
                         }
 
@@ -646,6 +648,8 @@ impl AddressLookup for MdnsAddressLookup {
 
 #[cfg(test)]
 mod tests {
+    use n0_future::StreamExt;
+
     use super::*;
 
     #[test]
@@ -731,6 +735,63 @@ mod tests {
             lookup_duration(Duration::from_secs(60)),
             Duration::from_secs(77)
         );
+    }
+
+    // These tests send sightings to the actor themselves, so they use no multicast. Each
+    // lookup has its own service name, so no other peer reaches it.
+
+    fn quiet_lookup(service_name: &str) -> MdnsAddressLookup {
+        MdnsAddressLookup::builder()
+            .advertise(false)
+            .service_name(service_name)
+            .build(iroh_base::SecretKey::from_bytes(&[1; 32]).public())
+            .unwrap()
+    }
+
+    fn sighting(seed: u8) -> AddressLookupItem {
+        sighting_on(seed, 1234)
+    }
+
+    fn sighting_on(seed: u8, port: u16) -> AddressLookupItem {
+        let id = iroh_base::SecretKey::from_bytes(&[seed; 32]).public();
+        let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
+            ([192, 168, 1, seed], port).into(),
+        )]);
+        AddressLookupItem::new(EndpointInfo::from_parts(id, data), NAME, None)
+    }
+
+    async fn see(lookup: &MdnsAddressLookup, item: &AddressLookupItem) {
+        lookup
+            .sender
+            .send(Message::Discovered(item.clone()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resolve_that_nobody_reads_does_not_stop_the_actor() {
+        let lookup = quiet_lookup("unread-resolve");
+        let peer = sighting(2);
+        let _unread = {
+            let (sender, receiver) = mpsc::channel(20);
+            lookup
+                .sender
+                .send(Message::Resolve(peer.endpoint_id(), sender))
+                .await
+                .unwrap();
+            receiver
+        };
+        // The channel of a resolve holds 20 items. Each sighting has new data.
+        for port in 1..=25 {
+            see(&lookup, &sighting_on(2, port)).await;
+        }
+        let mut second = lookup.resolve(peer.endpoint_id()).unwrap();
+        let item = time::timeout(Duration::from_secs(2), second.next())
+            .await
+            .expect("the actor does not answer a second resolve")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.endpoint_id(), peer.endpoint_id());
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
