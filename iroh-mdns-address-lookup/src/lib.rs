@@ -212,6 +212,86 @@ impl Subscriber {
     }
 }
 
+/// What the service says about its own endpoint.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Announced {
+    addrs: BTreeSet<SocketAddr>,
+    relay_url: Option<String>,
+    user_data: Option<String>,
+}
+
+/// One change of [`Announced`], which is one message to `swarm-discovery`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    SetTxt(&'static str, String),
+    RemoveTxt(&'static str),
+    Add(u16, Vec<IpAddr>),
+    RemovePort(u16),
+    RemoveAddr(IpAddr),
+}
+
+impl Announced {
+    fn new(data: &EndpointData) -> Self {
+        Self {
+            addrs: data.ip_addrs().copied().collect(),
+            relay_url: data.relay_urls().next().map(ToString::to_string),
+            user_data: data.user_data().map(ToString::to_string),
+        }
+    }
+
+    /// The changes that turn `self` into `next`. A query can be answered between two of them,
+    /// so no step takes away a value that `next` keeps. The TXT values go first: the node sends no
+    /// answer while it has no address.
+    fn changes_to(&self, next: &Self) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for (key, old, new) in [
+            (RELAY_URL_ATTRIBUTE, &self.relay_url, &next.relay_url),
+            (USER_DATA_ATTRIBUTE, &self.user_data, &next.user_data),
+        ] {
+            if old != new {
+                changes.push(match new {
+                    Some(value) => Change::SetTxt(key, value.clone()),
+                    None => Change::RemoveTxt(key),
+                });
+            }
+        }
+        let added = next.addrs.difference(&self.addrs);
+        changes.extend(added.map(|addr| Change::Add(addr.port(), vec![addr.ip()])));
+        for stale in self.addrs.difference(&next.addrs) {
+            let port = stale.port();
+            if !next.addrs.iter().any(|addr| addr.port() == port) {
+                changes.push(Change::RemovePort(port));
+            } else if !next.addrs.iter().any(|addr| addr.ip() == stale.ip()) {
+                changes.push(Change::RemoveAddr(stale.ip()));
+            } else {
+                // The port and the IP address both stay in use: only the whole port can go.
+                changes.push(Change::RemovePort(port));
+                let kept = next.addrs.iter().filter(|addr| addr.port() == port);
+                changes.push(Change::Add(port, kept.map(SocketAddr::ip).collect()));
+            }
+        }
+        changes
+    }
+}
+
+impl Change {
+    fn apply(self, discoverer: &DropGuard) {
+        match self {
+            Change::SetTxt(key, value) => {
+                if let Err(err) = discoverer.set_txt_attribute(key.to_string(), Some(value)) {
+                    warn!("Failed to set {key} in mDNS: {err:?}");
+                    // The old value is wrong now.
+                    discoverer.remove_txt_attribute(key.to_string());
+                }
+            }
+            Change::RemoveTxt(key) => discoverer.remove_txt_attribute(key.to_string()),
+            Change::Add(port, addrs) => discoverer.add(port, addrs),
+            Change::RemovePort(port) => discoverer.remove_port(port),
+            Change::RemoveAddr(addr) => discoverer.remove_addr(addr),
+        }
+    }
+}
+
 /// Manages the list of subscribers that are subscribed to this Address Lookup.
 #[derive(Debug)]
 struct Subscribers(Vec<Subscriber>);
@@ -414,6 +494,7 @@ impl MdnsAddressLookup {
             let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
+            let mut announced = Announced::default();
             let mut senders: HashMap<
                 PublicKey,
                 HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
@@ -430,25 +511,14 @@ impl MdnsAddressLookup {
                     }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
-                        address_lookup.remove_all();
-
                         // apply user-supplied filter
                         let data = data.apply_filter(&filter).into_owned();
 
-
-                        let addrs =
-                            MdnsAddressLookup::socketaddrs_to_addrs(data.ip_addrs());
-                        for addr in addrs {
-                            address_lookup.add(addr.0, addr.1)
+                        let next = Announced::new(&data);
+                        for change in announced.changes_to(&next) {
+                            change.apply(&address_lookup);
                         }
-                        if let Some(relay) = data.relay_urls().next()
-                            && let Err(err) = address_lookup.set_txt_attribute(RELAY_URL_ATTRIBUTE.to_string(), Some(relay.to_string()))  {
-                                warn!("Failed to set the relay url in mDNS: {err:?}");
-                        }
-                        if let Some(user_data) = data.user_data()
-                            && let Err(err) = address_lookup.set_txt_attribute(USER_DATA_ATTRIBUTE.to_string(), Some(user_data.to_string())) {
-                                warn!("Failed to set the user-defined data in mDNS: {err:?}");
-                        }
+                        announced = next;
                         continue;
                     }
                 };
@@ -1060,6 +1130,83 @@ mod tests {
                 None => Ok(()),
             }
         });
+    }
+
+    fn announced(addrs: &[&str], relay_url: Option<&str>) -> Announced {
+        Announced {
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            relay_url: relay_url.map(str::to_string),
+            user_data: relay_url.map(|_| "user".to_string()),
+        }
+    }
+
+    /// Each state that `swarm-discovery` can answer with while the changes arrive.
+    fn states(old: &Announced, next: &Announced) -> Vec<Announced> {
+        let mut state = old.clone();
+        let mut states = Vec::new();
+        for change in old.changes_to(next) {
+            let (key, value) = match change {
+                Change::SetTxt(key, value) => (Some(key), Some(value)),
+                Change::RemoveTxt(key) => (Some(key), None),
+                Change::Add(port, addrs) => {
+                    let added = addrs.into_iter().map(|ip| SocketAddr::new(ip, port));
+                    state.addrs.extend(added);
+                    (None, None)
+                }
+                Change::RemovePort(port) => {
+                    state.addrs.retain(|addr| addr.port() != port);
+                    (None, None)
+                }
+                Change::RemoveAddr(ip) => {
+                    state.addrs.retain(|addr| addr.ip() != ip);
+                    (None, None)
+                }
+            };
+            match key {
+                Some(RELAY_URL_ATTRIBUTE) => state.relay_url = value,
+                Some(_) => state.user_data = value,
+                None => {}
+            }
+            states.push(state.clone());
+        }
+        states
+    }
+
+    /// A receiver sees only an answer with an address. No such answer lacks the relay url or
+    /// the user data that the endpoint has.
+    #[test]
+    fn an_announce_never_lacks_the_relay_url_or_the_user_data() {
+        let relay = Some("https://relay.example.com/");
+        let first = announced(&["10.0.0.1:1"], relay);
+        for (old, next) in [
+            (Announced::default(), first.clone()),
+            (first, announced(&["10.0.0.2:2"], relay)),
+        ] {
+            for state in states(&old, &next) {
+                if !state.addrs.is_empty() {
+                    assert_eq!(state.relay_url, next.relay_url, "{state:?}");
+                    assert_eq!(state.user_data, next.user_data, "{state:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_announce_holds_exactly_the_new_values() {
+        let relay = Some("https://relay.example.com/");
+        let cases = [
+            announced(&["10.0.0.1:1", "10.0.0.2:2"], relay),
+            announced(&["10.0.0.1:2", "10.0.0.2:1"], relay),
+            announced(&["10.0.0.1:2"], None),
+            announced(&[], relay),
+            announced(&["10.0.0.1:1"], None),
+        ];
+        for old in &cases {
+            for next in &cases {
+                let last = states(old, next).pop().unwrap_or_else(|| old.clone());
+                assert_eq!(&last, next, "from {old:?}");
+            }
+        }
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
