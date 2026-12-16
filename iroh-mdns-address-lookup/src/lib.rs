@@ -390,18 +390,16 @@ impl MdnsAddressLookup {
                             continue;
                         }
 
-                        if !cache_discovery(&mut endpoint_addrs, item.clone()) {
-                            continue;
+                        let changed = cache_discovery(&mut endpoint_addrs, item.clone());
+                        if changed {
+                            debug!(
+                                ?discovered_endpoint_id,
+                                ?item,
+                                "adding endpoint to Mdns address book"
+                            );
                         }
-                        debug!(
-                            ?discovered_endpoint_id,
-                            ?item,
-                            "adding endpoint to Mdns address book"
-                        );
-                        let mut resolved = false;
                         if let Some(senders) = senders.get(&discovered_endpoint_id) {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            resolved = true;
                             for sender in senders.values() {
                                 // A holder that does not read must not stop the actor. A full
                                 // channel loses this item, and the next sighting comes again.
@@ -409,10 +407,9 @@ impl MdnsAddressLookup {
                             }
                         }
 
-                        // only send endpoints to the `subscriber` if they weren't explicitly resolved
-                        // in other words, endpoints sent to the `subscribers` should only be the ones that
-                        // have been "passively" discovered
-                        if !resolved {
+                        // A subscriber hears of each change, also of a peer that a resolve asked
+                        // for. A late subscriber gets the known peers when it subscribes.
+                        if changed {
                             subscribers.send(DiscoveryEvent::Discovered {
                                 endpoint_info: item.endpoint_info().clone(),
                                 last_updated: item.last_updated(),
@@ -455,6 +452,15 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
+                        for item in endpoint_addrs.values() {
+                            // A full channel loses the rest of the known peers.
+                            subscriber
+                                .try_send(DiscoveryEvent::Discovered {
+                                    endpoint_info: item.endpoint_info().clone(),
+                                    last_updated: item.last_updated(),
+                                })
+                                .ok();
+                        }
                         subscribers.push(subscriber);
                     }
                 }
@@ -653,7 +659,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refreshes_are_quiet_and_changed_addresses_replace_the_cache() {
+    fn cache_discovery_reports_a_change_and_keeps_the_newest_addresses() {
         let id = iroh_base::SecretKey::from_bytes(&[7; 32]).public();
         let make = |port| {
             let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
@@ -792,6 +798,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(item.endpoint_id(), peer.endpoint_id());
+    }
+
+    async fn discovered_id(
+        events: &mut (impl n0_future::Stream<Item = DiscoveryEvent> + Unpin),
+    ) -> EndpointId {
+        match time::timeout(Duration::from_secs(2), events.next()).await {
+            Ok(Some(DiscoveryEvent::Discovered { endpoint_info, .. })) => endpoint_info.endpoint_id,
+            other => panic!("no discovery: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_subscriber_gets_the_known_peers_without_a_new_sighting() {
+        let lookup = quiet_lookup("late-subscriber");
+        let peer = sighting(2);
+        let mut early = lookup.subscribe().await;
+        see(&lookup, &peer).await;
+        assert_eq!(discovered_id(&mut early).await, peer.endpoint_id());
+
+        let mut late = lookup.subscribe().await;
+        assert_eq!(discovered_id(&mut late).await, peer.endpoint_id());
+    }
+
+    /// An unchanged sighting is no event: the subscriber has the peer already.
+    #[tokio::test]
+    async fn an_unchanged_sighting_sends_no_event() {
+        let lookup = quiet_lookup("unchanged-sighting");
+        let peer = sighting(2);
+        let mut events = lookup.subscribe().await;
+        see(&lookup, &peer).await;
+        assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
+        see(&lookup, &peer).await;
+        // Another peer is the end mark: events arrive in the order of the peers. A second
+        // sighting of the same peer would replace the first one in the mailbox.
+        let mark = sighting(3);
+        see(&lookup, &mark).await;
+        assert_eq!(
+            discovered_id(&mut events).await,
+            mark.endpoint_id(),
+            "the unchanged sighting sent an event"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_first_seen_for_a_resolve_still_reaches_the_subscriber() {
+        let lookup = quiet_lookup("pending-resolve");
+        let peer = sighting(2);
+        let mut events = lookup.subscribe().await;
+        let (sender, mut resolved) = mpsc::channel(20);
+        lookup
+            .sender
+            .send(Message::Resolve(peer.endpoint_id(), sender))
+            .await
+            .unwrap();
+        see(&lookup, &peer).await;
+        let first = resolved.recv().await.unwrap().unwrap();
+        assert_eq!(first.endpoint_id(), peer.endpoint_id());
+        assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
