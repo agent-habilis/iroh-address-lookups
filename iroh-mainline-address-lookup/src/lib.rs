@@ -23,7 +23,10 @@ use n0_future::{
     task::{self, AbortOnDropHandle},
     time::{self, Duration},
 };
-use n0_mainline::{Dht, DhtBuilder, MutableItem};
+use n0_mainline::{
+    Dht, DhtBuilder, MutableItem,
+    errors::{PutMutableError, PutQueryError},
+};
 // DEFAULT_PKARR_TTL is private to iroh's pkarr module; redefine it here.
 const DEFAULT_PKARR_TTL: u32 = 30;
 
@@ -53,6 +56,29 @@ fn retry_delay_after(previous: Option<Duration>) -> Duration {
 /// We delay loop start a little so earlier tasks get replaced and only the latest
 /// endpoint data is published.
 const PUBLISH_DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
+
+/// What follows a put that failed.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterFailedPut {
+    /// The network can be away: try again soon, with the backoff.
+    Retry,
+    /// The nodes answered and said no: wait the republish delay.
+    Wait,
+    /// The DHT is gone: no further put can succeed.
+    Stop,
+}
+
+fn after_failed_put(error: &PutMutableError) -> AfterFailedPut {
+    match error {
+        PutMutableError::Query(PutQueryError::Shutdown) => AfterFailedPut::Stop,
+        // The DHT holds a newer record of this key: the clock stepped back, or a second
+        // process writes this key. The record can win after the clock passes it, so the
+        // hourly put goes on.
+        PutMutableError::Concurrency(_)
+        | PutMutableError::Query(PutQueryError::ErrorResponse(_)) => AfterFailedPut::Wait,
+        PutMutableError::Query(_) => AfterFailedPut::Retry,
+    }
+}
 
 /// Convert a [`SignedPacket`] to a mainline [`MutableItem`].
 fn signed_packet_to_mutable_item(packet: &SignedPacket) -> MutableItem {
@@ -282,17 +308,17 @@ impl DhtAddressLookup {
         let z32 = public_key.to_z32();
         let item = signed_packet_to_mutable_item(&signed_packet);
         let Ok(info) = this.0.dht.info().await else {
-            tracing::error!("failed to read dht info; stopping publish task");
+            tracing::warn!("failed to read dht info; stopping publish task");
             return;
         };
-        // One outage gives one warning: it ends with a put that succeeds.
+        // One outage gives one warning in each publish task: it ends with a put that succeeds.
         let mut warned = false;
         let mut retry = None;
         if info.routing_table_size() == 0 {
             // No put before the DHT is ready: a put with an empty routing table finds no node.
             loop {
                 let Ok(bootstrapped) = this.0.dht.bootstrapped().await else {
-                    tracing::error!("dht bootstrap probe failed; stopping publish task");
+                    tracing::warn!("dht bootstrap probe failed; stopping publish task");
                     return;
                 };
                 if bootstrapped {
@@ -335,8 +361,23 @@ impl DhtAddressLookup {
                 Err(e) => {
                     // Being unable to publish to the DHT is something that is expected
                     // to happen from time to time, so this does not warrant a error log.
-                    let delay = retry_delay_after(retry);
-                    retry = Some(delay);
+                    let delay = match after_failed_put(&e) {
+                        AfterFailedPut::Retry => {
+                            let delay = retry_delay_after(retry);
+                            retry = Some(delay);
+                            delay
+                        }
+                        AfterFailedPut::Wait => {
+                            retry = None;
+                            this.0.republish_delay
+                        }
+                        AfterFailedPut::Stop => {
+                            tracing::warn!(
+                                "pkarr publish error: {e}; no further put until the next change"
+                            );
+                            return;
+                        }
+                    };
                     let secs = delay.as_secs();
                     if warned {
                         tracing::debug!("pkarr publish error: {e}; next put in {secs}s");
@@ -409,7 +450,7 @@ mod tests {
 
     use iroh_base::{RelayUrl, TransportAddr};
     use n0_error::{Result, StdResultExt};
-    use n0_mainline::{Dht, Mode, Testnet};
+    use n0_mainline::{Dht, Mode, Testnet, errors::ConcurrencyError};
     use n0_tracing_test::traced_test;
     use url::Url;
 
@@ -417,6 +458,9 @@ mod tests {
 
     const OPEN: u8 = 0;
     const CLOSED: u8 = 1;
+    const REFUSE: u8 = 2;
+    /// The nodes answer a put with the error 302: they hold a newer record of the key.
+    const NEWER: u8 = 3;
 
     /// A UDP relay between the DHTs of a test and 1 node. Closed, it drops each datagram, as
     /// a network that is away does. Its port stays bound all the time.
@@ -444,6 +488,17 @@ mod tests {
                     if gate.load(Ordering::SeqCst) == CLOSED {
                         continue;
                     }
+                    let code = match gate.load(Ordering::SeqCst) {
+                        REFUSE => 203,
+                        NEWER => 302,
+                        _ => 0,
+                    };
+                    if code != 0
+                        && let Some(answer) = refusal(&buf[..len], code)
+                    {
+                        front.send_to(&answer, client).ok();
+                        continue;
+                    }
                     let up: &Arc<UdpSocket> = upstream.entry(client).or_insert_with(|| {
                         let up = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
                         let (back, front, gate) = (up.clone(), front.clone(), gate.clone());
@@ -462,6 +517,23 @@ mod tests {
             });
             Self { bootstrap, state }
         }
+    }
+
+    /// The error answer to a put query, with the transaction id of the query.
+    fn refusal(query: &[u8], code: u16) -> Option<Vec<u8>> {
+        let find = |from: usize, text: &[u8]| {
+            let at = query[from..].windows(text.len()).position(|w| w == text)?;
+            Some(from + at + text.len())
+        };
+        let id_at = find(find(0, b"1:q3:put")?, b"1:t")?;
+        let colon = find(id_at, b":")?;
+        let len: usize = std::str::from_utf8(&query[id_at..colon - 1])
+            .ok()?
+            .parse()
+            .ok()?;
+        let id = query.get(id_at..colon + len)?;
+        let error = format!("d1:eli{code}e6:refusee1:t");
+        Some([error.as_bytes(), id, b"1:y1:ee"].concat())
     }
 
     /// A node and the gate in front of it.
@@ -525,6 +597,59 @@ mod tests {
             .await
             .expect(stringify!($condition))
         };
+    }
+
+    #[test]
+    fn a_dht_that_has_shut_down_ends_the_publish() {
+        let error = PutMutableError::Query(PutQueryError::Shutdown);
+        assert_eq!(after_failed_put(&error), AfterFailedPut::Stop);
+    }
+
+    /// The DHT holds a newer record. The put of the older one can win later, so it waits.
+    #[test]
+    fn a_put_that_lost_to_another_write_waits_the_republish_delay() {
+        for error in [ConcurrencyError::NotMostRecent, ConcurrencyError::CasFailed] {
+            let error = PutMutableError::Concurrency(error);
+            assert_eq!(after_failed_put(&error), AfterFailedPut::Wait);
+        }
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_put_that_lost_to_a_newer_record_warns_once_and_puts_again_in_an_hour() -> Result {
+        let (_node, gate) = node_behind_gate(OPEN).await?;
+        let (_, lookup) = lookup_behind(&gate, REPUBLISH_DELAY)?;
+        lookup.0.dht.bootstrapped().await.anyerr()?;
+        gate.set(NEWER);
+        publish_relay(&lookup)?;
+        wait_for!(count!("", "pkarr publish error") >= 1);
+        // A loop that does not wait would put again within this time.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count!("", "pkarr publish error"), 1);
+        assert_eq!(count!("WARN", "pkarr publish error"), 1);
+        assert_eq!(count!("", "next put in 3600s"), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_put_that_found_no_answer_is_tried_again_soon() {
+        for error in [PutQueryError::NoClosestNodes, PutQueryError::Timeout] {
+            let error = PutMutableError::Query(error);
+            assert_eq!(after_failed_put(&error), AfterFailedPut::Retry);
+        }
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_put_that_the_nodes_refuse_waits_the_republish_delay() -> Result {
+        let (_node, gate) = node_behind_gate(OPEN).await?;
+        let (_, lookup) = lookup_behind(&gate, REPUBLISH_DELAY)?;
+        lookup.0.dht.bootstrapped().await.anyerr()?;
+        gate.set(REFUSE);
+        publish_relay(&lookup)?;
+        wait_for!(count!("", "pkarr publish error") >= 1);
+        assert_eq!(count!("", "next put in 3600s"), 1);
+        Ok(())
     }
 
     #[test]
