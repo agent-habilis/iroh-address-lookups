@@ -1283,6 +1283,43 @@ mod tests {
         }
     }
 
+    /// An address that stays is in each answer, with 1 exception: see the next test.
+    #[test]
+    fn an_announce_never_lacks_an_address_that_stays() {
+        let relay = Some("https://relay.example.com/");
+        let cases = [
+            announced(&["10.0.0.1:1"], relay),
+            announced(&["10.0.0.1:1", "10.0.0.2:2"], relay),
+            announced(&["10.0.0.1:1", "10.0.0.3:3"], relay),
+            announced(&["10.0.0.2:2"], relay),
+        ];
+        for old in &cases {
+            for next in &cases {
+                for state in states(old, next) {
+                    for kept in old.addrs.intersection(&next.addrs) {
+                        assert!(
+                            state.addrs.contains(kept),
+                            "{kept} lacks, from {old:?} to {next:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `swarm-discovery` removes an address only with its whole port or with its IP address
+    /// in each port. If the port and the IP address of a stale address both stay in use, the
+    /// port goes and its kept addresses come again: an answer between the 2 messages lacks
+    /// them.
+    #[test]
+    fn an_address_that_shares_its_port_and_its_ip_is_absent_for_one_answer() {
+        let old = announced(&["10.0.0.1:1", "10.0.0.2:1", "10.0.0.2:2"], None);
+        let next = announced(&["10.0.0.1:1", "10.0.0.2:2"], None);
+        let states = states(&old, &next);
+        assert!(!states[0].addrs.contains(&"10.0.0.1:1".parse().unwrap()));
+        assert_eq!(states.last().unwrap(), &next);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_lost_change_is_repaired_within_60_seconds() {
         let relay = Some("https://relay.example.com/");
