@@ -32,4 +32,5 @@ ignore = [
 allow-git = [
     "https://github.com/agent-habilis/iroh",
     "https://github.com/agent-habilis/noq",
+    "https://github.com/n0-computer/n0-dns-resolver",
 ]
