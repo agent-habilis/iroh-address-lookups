@@ -302,12 +302,14 @@ impl DhtAddressLookup {
     /// Publishes the current endpoint information to the DHT and refreshes it periodically.
     ///
     /// We publish without CAS. We assume a single logical writer per endpoint key.
-    async fn publish_loop(self, signed_packet: SignedPacket) {
-        let this = self;
+    ///
+    /// The task owns the DHT handle and not the lookup. The lookup ends its task when it
+    /// drops, and a task that holds the lookup keeps it alive.
+    async fn publish_loop(dht: Dht, republish_delay: Duration, signed_packet: SignedPacket) {
         let public_key = signed_packet.public_key();
         let z32 = public_key.to_z32();
         let item = signed_packet_to_mutable_item(&signed_packet);
-        let Ok(info) = this.0.dht.info().await else {
+        let Ok(info) = dht.info().await else {
             tracing::warn!("failed to read dht info; stopping publish task");
             return;
         };
@@ -317,7 +319,7 @@ impl DhtAddressLookup {
         if info.routing_table_size() == 0 {
             // No put before the DHT is ready: a put with an empty routing table finds no node.
             loop {
-                let Ok(bootstrapped) = this.0.dht.bootstrapped().await else {
+                let Ok(bootstrapped) = dht.bootstrapped().await else {
                     tracing::warn!("dht bootstrap probe failed; stopping publish task");
                     return;
                 };
@@ -350,13 +352,13 @@ impl DhtAddressLookup {
         }
 
         loop {
-            let res = this.0.dht.put_mutable(item.clone(), None).await;
+            let res = dht.put_mutable(item.clone(), None).await;
             let delay = match res {
                 Ok(_) => {
                     tracing::debug!("pkarr publish success. published under {z32}");
                     warned = false;
                     retry = None;
-                    this.0.republish_delay
+                    republish_delay
                 }
                 Err(e) => {
                     // Being unable to publish to the DHT is something that is expected
@@ -369,7 +371,7 @@ impl DhtAddressLookup {
                         }
                         AfterFailedPut::Wait => {
                             retry = None;
-                            this.0.republish_delay
+                            republish_delay
                         }
                         AfterFailedPut::Stop => {
                             tracing::warn!(
@@ -414,8 +416,9 @@ impl AddressLookup for DhtAddressLookup {
             tracing::warn!("failed to create signed packet");
             return;
         };
-        let this = self.clone();
-        let curr = task::spawn(this.publish_loop(signed_packet));
+        let dht = self.0.dht.clone();
+        let republish_delay = self.0.republish_delay;
+        let curr = task::spawn(Self::publish_loop(dht, republish_delay, signed_packet));
         let mut task = self.0.task.lock().expect("poisoned");
         *task = Some(AbortOnDropHandle::new(curr));
     }
@@ -467,11 +470,17 @@ mod tests {
     struct Gate {
         bootstrap: [String; 1],
         state: Arc<AtomicU8>,
+        /// The puts that the gate answered with an error.
+        refused: Arc<AtomicUsize>,
     }
 
     impl Gate {
         fn set(&self, state: u8) {
             self.state.store(state, Ordering::SeqCst);
+        }
+
+        fn refused(&self) -> usize {
+            self.refused.load(Ordering::SeqCst)
         }
 
         fn new(port: u16, state: u8) -> Self {
@@ -480,6 +489,8 @@ mod tests {
             let bootstrap = [front.local_addr().unwrap().to_string()];
             let state = Arc::new(AtomicU8::new(state));
             let gate = state.clone();
+            let refused = Arc::new(AtomicUsize::new(0));
+            let count = refused.clone();
             std::thread::spawn(move || {
                 // 1 socket to the node for each client, so that an answer finds its way back.
                 let mut upstream = std::collections::HashMap::new();
@@ -496,6 +507,7 @@ mod tests {
                     if code != 0
                         && let Some(answer) = refusal(&buf[..len], code)
                     {
+                        count.fetch_add(1, Ordering::SeqCst);
                         front.send_to(&answer, client).ok();
                         continue;
                     }
@@ -515,7 +527,11 @@ mod tests {
                     up.send_to(&buf[..len], node_addr).ok();
                 }
             });
-            Self { bootstrap, state }
+            Self {
+                bootstrap,
+                state,
+                refused,
+            }
         }
     }
 
@@ -649,6 +665,25 @@ mod tests {
         publish_relay(&lookup)?;
         wait_for!(count!("", "pkarr publish error") >= 1);
         assert_eq!(count!("", "next put in 3600s"), 1);
+        Ok(())
+    }
+
+    /// A lookup that nobody holds publishes no more.
+    #[tokio::test]
+    async fn a_dropped_lookup_puts_no_more() -> Result {
+        const SHORT: Duration = Duration::from_millis(100);
+        let (_node, gate) = node_behind_gate(OPEN).await?;
+        let (_, lookup) = lookup_behind(&gate, SHORT)?;
+        lookup.0.dht.bootstrapped().await.anyerr()?;
+        gate.set(REFUSE);
+        publish_relay(&lookup)?;
+        wait_for!(gate.refused() >= 2);
+        drop(lookup);
+        // A put that was on its way can still arrive.
+        time::sleep(SHORT * 5).await;
+        let puts = gate.refused();
+        time::sleep(SHORT * 10).await;
+        assert_eq!(gate.refused(), puts, "a dropped lookup still puts");
         Ok(())
     }
 
