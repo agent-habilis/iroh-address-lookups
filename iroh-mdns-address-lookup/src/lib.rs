@@ -230,6 +230,88 @@ enum Change {
     RemoveAddr(IpAddr),
 }
 
+/// How often the service says its state again.
+const REPAIR_EVERY: Duration = Duration::from_secs(60);
+
+fn announce(announcer: &mut Announcer, changes: Vec<Change>, discoverer: &DropGuard) {
+    for change in changes {
+        if let Some(key) = change.apply(discoverer) {
+            announcer.refused(key);
+        }
+    }
+}
+
+/// What the service says about its endpoint, and how it tells it to `swarm-discovery`.
+///
+/// `swarm-discovery` drops a message when its mailbox of 128 is full, and a drop is not
+/// reported. So the state goes again every [`REPAIR_EVERY`].
+#[derive(Debug, Default)]
+struct Announcer {
+    announced: Announced,
+    /// The addresses that were taken away since the last repair.
+    removed: BTreeSet<SocketAddr>,
+    timer: Option<time::Interval>,
+}
+
+impl Announcer {
+    /// The messages that make `next` the state.
+    fn update(&mut self, next: Announced) -> Vec<Change> {
+        let changes = self.announced.changes_to(&next);
+        self.removed
+            .extend(self.announced.addrs.difference(&next.addrs));
+        self.removed.retain(|addr| !next.addrs.contains(addr));
+        self.announced = next;
+        changes
+    }
+
+    /// The value was refused: it is not said, and the next update tries it again.
+    fn refused(&mut self, key: &str) {
+        match key {
+            RELAY_URL_ATTRIBUTE => self.announced.relay_url = None,
+            _ => self.announced.user_data = None,
+        }
+    }
+
+    /// Waits until a repair is due and returns its messages.
+    async fn repair_due(&mut self) -> Vec<Change> {
+        self.timer
+            .get_or_insert_with(|| {
+                let mut timer =
+                    time::interval_at(time::Instant::now() + REPAIR_EVERY, REPAIR_EVERY);
+                // Late repairs do not come in a burst.
+                timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                timer
+            })
+            .tick()
+            .await;
+        self.repair()
+    }
+
+    /// The messages that say the state again. They change nothing if no message was lost, and
+    /// they take away no address that stays, with the exception of `changes_to`.
+    fn repair(&mut self) -> Vec<Change> {
+        let current = &self.announced;
+        // As if the service still said the removed addresses, and no TXT value.
+        let before = Announced {
+            addrs: &current.addrs | &self.removed,
+            ..Announced::default()
+        };
+        let mut changes = before.changes_to(current);
+        for (key, value) in [
+            (RELAY_URL_ATTRIBUTE, &current.relay_url),
+            (USER_DATA_ATTRIBUTE, &current.user_data),
+        ] {
+            if value.is_none() {
+                changes.push(Change::RemoveTxt(key));
+            }
+        }
+        let addrs = current.addrs.iter();
+        changes.extend(addrs.map(|addr| Change::Add(addr.port(), vec![addr.ip()])));
+        self.removed.clear();
+        changes
+    }
+}
+
 impl Announced {
     fn new(data: &EndpointData) -> Self {
         Self {
@@ -275,13 +357,15 @@ impl Announced {
 }
 
 impl Change {
-    fn apply(self, discoverer: &DropGuard) {
+    /// Returns the TXT key of a value that `swarm-discovery` refused.
+    fn apply(self, discoverer: &DropGuard) -> Option<&'static str> {
         match self {
             Change::SetTxt(key, value) => {
                 if let Err(err) = discoverer.set_txt_attribute(key.to_string(), Some(value)) {
                     warn!("Failed to set {key} in mDNS: {err:?}");
                     // The old value is wrong now.
                     discoverer.remove_txt_attribute(key.to_string());
+                    return Some(key);
                 }
             }
             Change::RemoveTxt(key) => discoverer.remove_txt_attribute(key.to_string()),
@@ -289,6 +373,7 @@ impl Change {
             Change::RemovePort(port) => discoverer.remove_port(port),
             Change::RemoveAddr(addr) => discoverer.remove_addr(addr),
         }
+        None
     }
 }
 
@@ -494,7 +579,7 @@ impl MdnsAddressLookup {
             let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
-            let mut announced = Announced::default();
+            let mut announcer = Announcer::default();
             let mut senders: HashMap<
                 PublicKey,
                 HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
@@ -515,10 +600,12 @@ impl MdnsAddressLookup {
                         let data = data.apply_filter(&filter).into_owned();
 
                         let next = Announced::new(&data);
-                        for change in announced.changes_to(&next) {
-                            change.apply(&address_lookup);
-                        }
-                        announced = next;
+                        let changes = announcer.update(next);
+                        announce(&mut announcer, changes, &address_lookup);
+                        continue;
+                    }
+                    changes = announcer.repair_due() => {
+                        announce(&mut announcer, changes, &address_lookup);
                         continue;
                     }
                 };
@@ -1145,31 +1232,36 @@ mod tests {
         let mut state = old.clone();
         let mut states = Vec::new();
         for change in old.changes_to(next) {
-            let (key, value) = match change {
-                Change::SetTxt(key, value) => (Some(key), Some(value)),
-                Change::RemoveTxt(key) => (Some(key), None),
-                Change::Add(port, addrs) => {
-                    let added = addrs.into_iter().map(|ip| SocketAddr::new(ip, port));
-                    state.addrs.extend(added);
-                    (None, None)
-                }
-                Change::RemovePort(port) => {
-                    state.addrs.retain(|addr| addr.port() != port);
-                    (None, None)
-                }
-                Change::RemoveAddr(ip) => {
-                    state.addrs.retain(|addr| addr.ip() != ip);
-                    (None, None)
-                }
-            };
-            match key {
-                Some(RELAY_URL_ATTRIBUTE) => state.relay_url = value,
-                Some(_) => state.user_data = value,
-                None => {}
-            }
+            model(&mut state, change);
             states.push(state.clone());
         }
         states
+    }
+
+    /// What `swarm-discovery` does with one message (`update_response` in its `sender.rs`).
+    fn model(state: &mut Announced, change: Change) {
+        let (key, value) = match change {
+            Change::SetTxt(key, value) => (Some(key), Some(value)),
+            Change::RemoveTxt(key) => (Some(key), None),
+            Change::Add(port, addrs) => {
+                let added = addrs.into_iter().map(|ip| SocketAddr::new(ip, port));
+                state.addrs.extend(added);
+                (None, None)
+            }
+            Change::RemovePort(port) => {
+                state.addrs.retain(|addr| addr.port() != port);
+                (None, None)
+            }
+            Change::RemoveAddr(ip) => {
+                state.addrs.retain(|addr| addr.ip() != ip);
+                (None, None)
+            }
+        };
+        match key {
+            Some(RELAY_URL_ATTRIBUTE) => state.relay_url = value,
+            Some(_) => state.user_data = value,
+            None => {}
+        }
     }
 
     /// A receiver sees only an answer with an address. No such answer lacks the relay url or
@@ -1189,6 +1281,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_change_is_repaired_within_60_seconds() {
+        let relay = Some("https://relay.example.com/");
+        let old = announced(&["10.0.0.1:1", "10.0.0.4:1", "10.0.0.2:2"], relay);
+        let next = announced(
+            &["10.0.0.1:1", "10.0.0.3:3"],
+            Some("https://other.example.com/"),
+        );
+        let mut announcer = Announcer::default();
+        let mut state = Announced::default();
+        for change in announcer.update(old) {
+            model(&mut state, change);
+        }
+        // A full mailbox drops the new address, the new relay url and the 2 removals.
+        for change in announcer.update(next.clone()) {
+            let lost = matches!(
+                change,
+                Change::Add(3, _)
+                    | Change::SetTxt(RELAY_URL_ATTRIBUTE, _)
+                    | Change::RemovePort(2)
+                    | Change::RemoveAddr(_)
+            );
+            if !lost {
+                model(&mut state, change);
+            }
+        }
+        assert_ne!(state, next);
+
+        let dropped = time::Instant::now();
+        let repair = announcer.repair_due().await;
+        assert!(dropped.elapsed() <= Duration::from_secs(60));
+        let held: Vec<_> = state.addrs.intersection(&next.addrs).copied().collect();
+        for change in repair {
+            model(&mut state, change);
+            for addr in &held {
+                assert!(state.addrs.contains(addr), "{addr} lacks in the repair");
+            }
+            assert!(state.relay_url.is_some(), "no relay url in the repair");
+        }
+        assert_eq!(state, next);
+    }
+
+    /// With no lost message a repair changes no answer. The exception is a removal of an
+    /// address that shares its port and its IP address with addresses that stay.
+    #[test]
+    fn a_repair_with_no_loss_changes_no_answer() {
+        let relay = Some("https://relay.example.com/");
+        let cases = [
+            announced(&["10.0.0.1:1", "10.0.0.2:2"], relay),
+            announced(&["10.0.0.1:2", "10.0.0.2:1"], relay),
+            announced(&["10.0.0.1:2"], None),
+            announced(&[], relay),
+            announced(&["10.0.0.1:1"], None),
+        ];
+        for old in &cases {
+            for next in &cases {
+                let mut announcer = Announcer::default();
+                announcer.update(old.clone());
+                announcer.update(next.clone());
+                let shared = old.addrs.difference(&next.addrs).any(|stale| {
+                    next.addrs.iter().any(|addr| addr.port() == stale.port())
+                        && next.addrs.iter().any(|addr| addr.ip() == stale.ip())
+                });
+                let mut state = next.clone();
+                for change in announcer.repair() {
+                    model(&mut state, change);
+                    if !shared {
+                        assert_eq!(&state, next, "from {old:?}");
+                    }
+                }
+                assert_eq!(&state, next, "from {old:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_value_is_tried_again_with_the_next_update_only() {
+        let relay = Some("https://relay.example.com/");
+        let mut announcer = Announcer::default();
+        announcer.update(announced(&["10.0.0.1:1"], relay));
+        announcer.refused(RELAY_URL_ATTRIBUTE);
+        let is_set = |change: &Change| matches!(change, Change::SetTxt(RELAY_URL_ATTRIBUTE, _));
+        assert!(!announcer.repair().iter().any(is_set));
+        let changes = announcer.update(announced(&["10.0.0.1:1"], relay));
+        assert!(changes.iter().any(is_set), "{changes:?}");
     }
 
     #[test]
