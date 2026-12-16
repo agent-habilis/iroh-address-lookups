@@ -1332,7 +1332,7 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=41cd42271e34a1590568c1c9715ce489e4e00137#41cd42271e34a1590568c1c9715ce489e4e00137"
+source = "git+https://github.com/agent-habilis/iroh?rev=f415fb1e221e579c05f0e95c36c9541542914e86#f415fb1e221e579c05f0e95c36c9541542914e86"
 dependencies = [
  "backon",
  "blake3",
@@ -1381,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=41cd42271e34a1590568c1c9715ce489e4e00137#41cd42271e34a1590568c1c9715ce489e4e00137"
+source = "git+https://github.com/agent-habilis/iroh?rev=f415fb1e221e579c05f0e95c36c9541542914e86#f415fb1e221e579c05f0e95c36c9541542914e86"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1400,7 +1400,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=41cd42271e34a1590568c1c9715ce489e4e00137#41cd42271e34a1590568c1c9715ce489e4e00137"
+source = "git+https://github.com/agent-habilis/iroh?rev=f415fb1e221e579c05f0e95c36c9541542914e86#f415fb1e221e579c05f0e95c36c9541542914e86"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1490,7 +1490,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=41cd42271e34a1590568c1c9715ce489e4e00137#41cd42271e34a1590568c1c9715ce489e4e00137"
+source = "git+https://github.com/agent-habilis/iroh?rev=f415fb1e221e579c05f0e95c36c9541542914e86#f415fb1e221e579c05f0e95c36c9541542914e86"
 dependencies = [
  "blake3",
  "bytes",
@@ -1505,7 +1505,7 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-metrics",
- "lru",
+ "lru 0.19.2",
  "n0-error",
  "n0-future",
  "noq",
@@ -1703,6 +1703,15 @@ dependencies = [
 
 [[package]]
 name = "lru"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "lru"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
@@ -1778,12 +1787,13 @@ dependencies = [
 [[package]]
 name = "n0-dns-resolver"
 version = "0.1.2"
-source = "git+https://github.com/n0-computer/n0-dns-resolver?rev=62294787d4e43461a3dd7263c7dd9f21ceea615b#62294787d4e43461a3dd7263c7dd9f21ceea615b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a"
 dependencies = [
  "derive_more",
  "ipconfig",
  "jni 0.22.4",
- "lru",
+ "lru 0.18.5",
  "n0-error",
  "n0-future",
  "ndk-context",
@@ -1852,7 +1862,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-core",
  "hex",
- "lru",
+ "lru 0.19.2",
  "n0-error",
  "noq-udp",
  "rand",
