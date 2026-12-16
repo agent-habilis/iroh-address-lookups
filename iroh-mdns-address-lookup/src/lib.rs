@@ -752,12 +752,13 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn mdns_publish_resolve() -> Result {
+            let service = own_service_name();
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
             // Create Address LookupA with advertise=false (only listens)
-            let (_, address_lookup_a) = make_address_lookup(&mut rng, false)?;
+            let (_, address_lookup_a) = make_address_lookup(&mut rng, false, &service)?;
             // Create Address LookupB with advertise=true (will broadcast)
-            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, true)?;
+            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, true, &service)?;
 
             // make addr info for discoverer b
             let user_data: UserData = "foobar".parse()?;
@@ -817,9 +818,10 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn mdns_publish_expire() -> Result {
+            let service = own_service_name();
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-            let (_, address_lookup_a) = make_address_lookup(&mut rng, false)?;
-            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, true)?;
+            let (_, address_lookup_a) = make_address_lookup(&mut rng, false, &service)?;
+            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, true, &service)?;
 
             // publish address_lookup_b's address
             let endpoint_data =
@@ -874,18 +876,19 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn mdns_subscribe() -> Result {
+            let service = own_service_name();
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
             let num_endpoints = 5;
             let mut endpoint_ids = BTreeSet::new();
             let mut address_lookup_list = vec![];
 
-            let (_, address_lookup) = make_address_lookup(&mut rng, false)?;
+            let (_, address_lookup) = make_address_lookup(&mut rng, false, &service)?;
             let endpoint_data =
                 EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:11111".parse().unwrap())]);
 
             for i in 0..num_endpoints {
-                let (endpoint_id, address_lookup) = make_address_lookup(&mut rng, true)?;
+                let (endpoint_id, address_lookup) = make_address_lookup(&mut rng, true, &service)?;
                 let user_data: UserData = format!("endpoint{i}").parse()?;
                 let endpoint_data = endpoint_data.clone().with_user_data(user_data.clone());
                 endpoint_ids.insert((endpoint_id, Some(user_data)));
@@ -923,12 +926,13 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn non_advertising_endpoint_not_discovered() -> Result {
+            let service = own_service_name();
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
-            let (_, address_lookup_a) = make_address_lookup(&mut rng, false)?;
-            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, false)?;
+            let (_, address_lookup_a) = make_address_lookup(&mut rng, false, &service)?;
+            let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, false, &service)?;
 
-            let (endpoint_id_c, address_lookup_c) = make_address_lookup(&mut rng, true)?;
+            let (endpoint_id_c, address_lookup_c) = make_address_lookup(&mut rng, true, &service)?;
             let endpoint_data_c =
                 EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:22222".parse().unwrap())]);
             address_lookup_c.publish(&endpoint_data_c);
@@ -957,25 +961,28 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn test_service_names() -> Result {
+            let (service, other_service) = (own_service_name(), own_service_name());
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
             // Create an Address Lookupusing the default
             // service name
             let id_a = SecretKey::from_bytes(&rng.random()).public();
-            let address_lookup_a = MdnsAddressLookup::builder().build(id_a)?;
+            let address_lookup_a = MdnsAddressLookup::builder()
+                .service_name(&service)
+                .build(id_a)?;
 
             // Create a Address Lookupusing a custom
             // service name
             let id_b = SecretKey::from_bytes(&rng.random()).public();
             let address_lookup_b = MdnsAddressLookup::builder()
-                .service_name("different.name")
+                .service_name(&other_service)
                 .build(id_b)?;
 
             // Create an Address Lookupusing the same
             // custom service name
             let id_c = SecretKey::from_bytes(&rng.random()).public();
             let address_lookup_c = MdnsAddressLookup::builder()
-                .service_name("different.name")
+                .service_name(&other_service)
                 .build(id_c)?;
 
             let endpoint_data_a =
@@ -1017,13 +1024,14 @@ mod tests {
         #[tokio::test]
         #[traced_test]
         async fn mdns_publish_relay_url() -> Result {
+            let service = own_service_name();
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
             // Create an mdns address lookup A that only listens
-            let (_, mdns_a) = make_address_lookup(&mut rng, false)?;
+            let (_, mdns_a) = make_address_lookup(&mut rng, false, &service)?;
 
             // Create an mdns address lookup B that includes a relay url for publishing
-            let (endpoint_id_b, mdns_b) = make_address_lookup(&mut rng, true)?;
+            let (endpoint_id_b, mdns_b) = make_address_lookup(&mut rng, true, &service)?;
             let relay_url: iroh_base::RelayUrl = "https://relay.example.com".parse().unwrap();
             let endpoint_data = EndpointData::from_iter([
                 TransportAddr::Ip("0.0.0.0:11111".parse().unwrap()),
@@ -1059,15 +1067,23 @@ mod tests {
             Ok(())
         }
 
+        /// A name of one test run. With the shared default name each iroh node of the LAN is in
+        /// the swarm of the test: fewer answers come from the own nodes, and expiry takes longer.
+        fn own_service_name() -> String {
+            format!("test-{:016x}", rand::random::<u64>())
+        }
+
         fn make_address_lookup<R: CryptoRng + ?Sized>(
             rng: &mut R,
             advertise: bool,
+            service: &str,
         ) -> Result<(PublicKey, MdnsAddressLookup)> {
             let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
             Ok((
                 endpoint_id,
                 MdnsAddressLookup::builder()
                     .advertise(advertise)
+                    .service_name(service)
                     .build(endpoint_id)?,
             ))
         }
