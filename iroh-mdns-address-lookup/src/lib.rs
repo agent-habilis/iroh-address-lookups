@@ -926,6 +926,8 @@ mod tests {
             Ok((
                 endpoint_id,
                 MdnsAddressLookup::builder()
+                    // An endpoint of another process on the LAN takes part in the default service.
+                    .service_name(format!("iroh-test-{}", std::process::id()))
                     .advertise(advertise)
                     .build(endpoint_id)?,
             ))
