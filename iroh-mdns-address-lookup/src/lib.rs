@@ -426,94 +426,59 @@ impl MdnsAddressLookup {
                         discovery_open = false;
                     }
                     ActorEvent::Discovery(Some((discovered_endpoint_id, peer_info))) => {
-                        trace!(?discovered_endpoint_id, ?peer_info, "Mdns discovery update");
-                        let discovered_endpoint_id =
-                            match PublicKey::from_str(&discovered_endpoint_id) {
-                                Ok(endpoint_id) => endpoint_id,
-                                Err(e) => {
-                                    warn!(
-                                        discovered_endpoint_id,
-                                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
-                                    );
-                                    continue;
-                                }
-                            };
-
-                        if discovered_endpoint_id == endpoint_id {
-                            continue;
-                        }
-
-                        if peer_info.is_expiry() {
-                            trace!(
-                                ?discovered_endpoint_id,
-                                "removing endpoint from Mdns address book"
-                            );
-                            endpoint_addrs.remove(&discovered_endpoint_id);
-                            subscribers.send(DiscoveryEvent::Expired {
-                                endpoint_id: discovered_endpoint_id,
-                            });
-                            continue;
-                        }
-
-                        debug!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "adding endpoint to Mdns address book"
+                        apply_discovery(
+                            endpoint_id,
+                            discovered_endpoint_id,
+                            peer_info,
+                            &mut endpoint_addrs,
+                            &mut senders,
+                            &mut subscribers,
                         );
-
-                        let mut resolved = false;
-                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
-                        if let Some(senders_for_peer) = senders.get_mut(&discovered_endpoint_id) {
-                            trace!(
-                                ?item,
-                                senders = senders_for_peer.len(),
-                                "sending AddressLookupItem"
-                            );
-                            senders_for_peer.retain(|_, sender| {
-                                if sender.send(Some(item.clone())).is_ok() {
-                                    resolved = true;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if senders_for_peer.is_empty() {
-                                senders.remove(&discovered_endpoint_id);
-                            }
-                        }
-                        endpoint_addrs.insert(discovered_endpoint_id, peer_info);
-
-                        // only send endpoints to the `subscriber` if they weren't explicitly resolved
-                        // in other words, endpoints sent to the `subscribers` should only be the ones that
-                        // have been "passively" discovered
-                        if !resolved {
-                            subscribers.send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            });
-                        }
                     }
-                    ActorEvent::Control(Some(Message::Resolve(endpoint_id, sender))) => {
+                    ActorEvent::Control(Some(Message::Resolve(target_id, sender))) => {
                         if sender.is_closed() {
                             continue;
                         }
+                        if discovery_open {
+                            let queued = discovery_rx.len();
+                            for _ in 0..queued {
+                                match discovery_rx.try_recv() {
+                                    Ok((discovered_endpoint_id, peer_info)) => {
+                                        apply_discovery(
+                                            endpoint_id,
+                                            discovered_endpoint_id,
+                                            peer_info,
+                                            &mut endpoint_addrs,
+                                            &mut senders,
+                                            &mut subscribers,
+                                        );
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        trace!("Mdns discovery channel closed");
+                                        discovery_open = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         let id = last_id + 1;
                         last_id = id;
-                        trace!(?endpoint_id, "Mdns Message::SendAddrs");
-                        if let Some(peer_info) = endpoint_addrs.get(&endpoint_id) {
-                            let item = peer_to_discovery_item(peer_info, &endpoint_id);
+                        trace!(endpoint_id = ?target_id, "Mdns Message::SendAddrs");
+                        if let Some(peer_info) = endpoint_addrs.get(&target_id) {
+                            let item = peer_to_discovery_item(peer_info, &target_id);
                             debug!(?item, "sending AddressLookupItem");
                             if sender.send(Some(item)).is_err() {
                                 continue;
                             }
                         }
-                        senders.entry(endpoint_id).or_default().insert(id, sender);
+                        senders.entry(target_id).or_default().insert(id, sender);
                         let timeout_sender = task_sender.clone();
                         timeouts.spawn(async move {
                             time::sleep(LOOKUP_DURATION).await;
-                            trace!(?endpoint_id, "resolution timeout");
+                            trace!(endpoint_id = ?target_id, "resolution timeout");
                             timeout_sender
-                                .send(Message::Timeout(endpoint_id, id))
+                                .send(Message::Timeout(target_id, id))
                                 .await
                                 .ok();
                         });
@@ -609,6 +574,81 @@ impl MdnsAddressLookup {
                 .or_insert(vec![socketaddr.ip()]);
         }
         addrs
+    }
+}
+
+fn apply_discovery(
+    own_endpoint_id: EndpointId,
+    discovered_endpoint_id: String,
+    peer_info: PeerRecord,
+    endpoint_addrs: &mut HashMap<PublicKey, PeerRecord>,
+    senders: &mut HashMap<PublicKey, HashMap<usize, watch::Sender<Option<AddressLookupItem>>>>,
+    subscribers: &mut Subscribers,
+) {
+    trace!(?discovered_endpoint_id, ?peer_info, "Mdns discovery update");
+    let discovered_endpoint_id = match PublicKey::from_str(&discovered_endpoint_id) {
+        Ok(endpoint_id) => endpoint_id,
+        Err(e) => {
+            warn!(
+                discovered_endpoint_id,
+                "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
+            );
+            return;
+        }
+    };
+
+    if discovered_endpoint_id == own_endpoint_id {
+        return;
+    }
+
+    if peer_info.is_expiry() {
+        trace!(
+            ?discovered_endpoint_id,
+            "removing endpoint from Mdns address book"
+        );
+        endpoint_addrs.remove(&discovered_endpoint_id);
+        subscribers.send(DiscoveryEvent::Expired {
+            endpoint_id: discovered_endpoint_id,
+        });
+        return;
+    }
+
+    debug!(
+        ?discovered_endpoint_id,
+        ?peer_info,
+        "adding endpoint to Mdns address book"
+    );
+
+    let mut resolved = false;
+    let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
+    if let Some(senders_for_peer) = senders.get_mut(&discovered_endpoint_id) {
+        trace!(
+            ?item,
+            senders = senders_for_peer.len(),
+            "sending AddressLookupItem"
+        );
+        senders_for_peer.retain(|_, sender| {
+            if sender.send(Some(item.clone())).is_ok() {
+                resolved = true;
+                true
+            } else {
+                false
+            }
+        });
+        if senders_for_peer.is_empty() {
+            senders.remove(&discovered_endpoint_id);
+        }
+    }
+    endpoint_addrs.insert(discovered_endpoint_id, peer_info);
+
+    // only send endpoints to the `subscriber` if they weren't explicitly resolved
+    // in other words, endpoints sent to the `subscribers` should only be the ones that
+    // have been "passively" discovered
+    if !resolved {
+        subscribers.send(DiscoveryEvent::Discovered {
+            endpoint_info: item.endpoint_info().clone(),
+            last_updated: item.last_updated(),
+        });
     }
 }
 
@@ -1924,6 +1964,116 @@ mod tests {
             assert!(
                 stream.next().await.is_none(),
                 "resolve stream must end after delivering the unseen record on timeout"
+            );
+            Ok(())
+        }
+
+        /// A resolve request must drain discovery updates already queued in the actor channel
+        /// before reading the cache, so it never serves a stale cached record when a newer update
+        /// or expiry is already pending.
+        #[tokio::test]
+        async fn mdns_resolve_drains_queued_update_before_reading_cache() -> Result {
+            use futures_util::FutureExt as _;
+
+            const UPDATE_PEERS: usize = 64;
+            const EXPIRY_PEERS: usize = 32;
+
+            let (peer_v1, peer_v2, peer_expired) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(8u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let data_v2 = peer_to_discovery_item(&peer_v2, &own_id)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+
+            // Phase 1: queued update must win over cached v1 on the very first resolve item.
+            let mut stale_updates = 0usize;
+            for _ in 0..UPDATE_PEERS {
+                let peer_id = SecretKey::from_bytes(&rng.random()).public();
+                let encoded = encode_endpoint_id(&peer_id);
+                callback(&encoded, peer_v1.clone());
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed while seeding update peer")?;
+                        if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                            && endpoint_info.endpoint_id == peer_id
+                        {
+                            return Ok::<_, Error>(());
+                        }
+                    }
+                })
+                .await
+                .std_context("timed out seeding update peer")??;
+
+                // Enqueue v2 synchronously, then immediately resolve without yielding first so
+                // both discovery_rx and recv are ready when the actor wakes up.
+                callback(&encoded, peer_v2.clone());
+                let mut stream = lookup.resolve(peer_id).unwrap();
+                let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .std_context("timed out resolving queued update")?
+                    .std_context("resolve stream closed early")??;
+                if first.endpoint_info().data != data_v2 {
+                    stale_updates += 1;
+                }
+                drop(stream);
+                expire_and_drain_sub(
+                    &mut callback,
+                    &peer_expired,
+                    &[(peer_id, encoded)],
+                    &mut sub,
+                )
+                .await?;
+            }
+
+            // Phase 2: queued expiry must win over cached v1 so resolve does not return stale v1.
+            let mut stale_expiries = 0usize;
+            for _ in 0..EXPIRY_PEERS {
+                let peer_id = SecretKey::from_bytes(&rng.random()).public();
+                let encoded = encode_endpoint_id(&peer_id);
+                callback(&encoded, peer_v1.clone());
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed while seeding expiry peer")?;
+                        if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                            && endpoint_info.endpoint_id == peer_id
+                        {
+                            return Ok::<_, Error>(());
+                        }
+                    }
+                })
+                .await
+                .std_context("timed out seeding expiry peer")??;
+
+                callback(&encoded, peer_expired.clone());
+                let mut stream = lookup.resolve(peer_id).unwrap();
+                let immediate = stream.next().now_or_never();
+                sync_actor_and_drain_sub(
+                    &mut rng,
+                    &lookup,
+                    &mut callback,
+                    &peer_v1,
+                    &peer_expired,
+                    &mut sub,
+                )
+                .await?;
+                if immediate.is_some() || stream.next().now_or_never().is_some() {
+                    stale_expiries += 1;
+                }
+            }
+
+            assert!(
+                stale_updates == 0 && stale_expiries == 0,
+                "resolve read stale cached record before draining queued discovery updates: stale_updates={stale_updates}/{UPDATE_PEERS}, stale_expiries={stale_expiries}/{EXPIRY_PEERS}"
             );
             Ok(())
         }
