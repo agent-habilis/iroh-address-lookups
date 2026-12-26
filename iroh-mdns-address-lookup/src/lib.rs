@@ -958,15 +958,9 @@ mod tests {
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
             let service = format!("iroh-test-upd-{}", std::process::id());
             let id_a = SecretKey::from_bytes(&rng.random()).public();
-            let mdns_a = MdnsAddressLookup::builder()
-                .service_name(service.clone())
-                .advertise(false)
-                .build(id_a)?;
+            let mdns_a = make_loopback_address_lookup(id_a, service.clone(), false)?;
             let id_b = SecretKey::from_bytes(&rng.random()).public();
-            let mdns_b = MdnsAddressLookup::builder()
-                .service_name(service)
-                .advertise(true)
-                .build(id_b)?;
+            let mdns_b = make_loopback_address_lookup(id_b, service, true)?;
 
             let data_a =
                 EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:11111".parse().unwrap())]);
@@ -1054,6 +1048,31 @@ mod tests {
             data_encoding::BASE32_NOPAD
                 .encode(endpoint_id.as_bytes())
                 .to_ascii_lowercase()
+        }
+
+        fn make_loopback_address_lookup(
+            endpoint_id: PublicKey,
+            service: String,
+            advertise: bool,
+        ) -> Result<MdnsAddressLookup> {
+            use std::net::Ipv4Addr;
+
+            let endpoint_id_str = encode_endpoint_id(&endpoint_id);
+            MdnsAddressLookup::start(
+                endpoint_id,
+                advertise,
+                AddrFilter::default(),
+                |callback, rt| {
+                    Discoverer::new_interactive(service, endpoint_id_str)
+                        .with_callback(callback)
+                        .with_ip_class(IpClass::V4Only)
+                        .with_multicast_interfaces_v4(vec![Ipv4Addr::LOCALHOST])
+                        .spawn(rt)
+                        .map(Some)
+                        .map_err(|e| AddressLookupBuilderError::from_err("mdns", e))
+                },
+            )
+            .std_context("building loopback mDNS address-lookup")
         }
 
         fn make_manual_lookup(own_id: PublicKey) -> Result<(MdnsAddressLookup, DiscoveryCallback)> {
