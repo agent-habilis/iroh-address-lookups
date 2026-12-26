@@ -111,13 +111,20 @@ pub struct MdnsAddressLookup {
 
 #[derive(Debug)]
 enum Message {
-    Discovered(String, Peer),
     Resolve(
         EndpointId,
         mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>,
     ),
     Timeout(EndpointId, usize),
-    Subscribe(mpsc::Sender<DiscoveryEvent>),
+    Subscribe(
+        mpsc::Sender<DiscoveryEvent>,
+        tokio::sync::oneshot::Sender<()>,
+    ),
+}
+
+enum ActorEvent {
+    Control(Option<Message>),
+    Discovery(Option<(String, Peer)>),
 }
 
 /// Manages the list of subscribers that are subscribed to this Address Lookup.
@@ -300,8 +307,9 @@ impl MdnsAddressLookup {
         debug!("Creating new Mdns service");
         let (send, mut recv) = mpsc::channel(64);
         let task_sender = send.clone();
+        let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel();
         let rt = tokio::runtime::Handle::current();
-        let callback = Self::discovery_callback(task_sender.clone(), rt.clone());
+        let callback = Self::discovery_callback(discovery_tx);
         let address_lookup = make_discoverer(callback, &rt)?;
 
         let local_addrs: Watchable<Option<EndpointData>> = Watchable::default();
@@ -315,11 +323,13 @@ impl MdnsAddressLookup {
                 HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
             > = HashMap::default();
             let mut timeouts = JoinSet::new();
+            let mut discovery_open = true;
             loop {
                 trace!(?endpoint_addrs, "Mdns Service loop tick");
-                let msg = tokio::select! {
-                    msg = recv.recv() => {
-                        msg
+                let event = tokio::select! {
+                    msg = recv.recv() => ActorEvent::Control(msg),
+                    discovered = discovery_rx.recv(), if discovery_open => {
+                        ActorEvent::Discovery(discovered)
                     }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
@@ -348,8 +358,8 @@ impl MdnsAddressLookup {
                         continue;
                     }
                 };
-                let msg = match msg {
-                    None => {
+                match event {
+                    ActorEvent::Control(None) => {
                         error!("Mdns channel closed");
                         error!("closing Mdns");
                         timeouts.abort_all();
@@ -358,15 +368,12 @@ impl MdnsAddressLookup {
                         }
                         return;
                     }
-                    Some(msg) => msg,
-                };
-                match msg {
-                    Message::Discovered(discovered_endpoint_id, peer_info) => {
-                        trace!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "Mdns Message::Discovered"
-                        );
+                    ActorEvent::Discovery(None) => {
+                        trace!("Mdns discovery channel closed");
+                        discovery_open = false;
+                    }
+                    ActorEvent::Discovery(Some((discovered_endpoint_id, peer_info))) => {
+                        trace!(?discovered_endpoint_id, ?peer_info, "Mdns discovery update");
                         let discovered_endpoint_id =
                             match PublicKey::from_str(&discovered_endpoint_id) {
                                 Ok(endpoint_id) => endpoint_id,
@@ -430,7 +437,7 @@ impl MdnsAddressLookup {
                             });
                         }
                     }
-                    Message::Resolve(endpoint_id, sender) => {
+                    ActorEvent::Control(Some(Message::Resolve(endpoint_id, sender))) => {
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
@@ -456,7 +463,7 @@ impl MdnsAddressLookup {
                                 .ok();
                         });
                     }
-                    Message::Timeout(endpoint_id, id) => {
+                    ActorEvent::Control(Some(Message::Timeout(endpoint_id, id))) => {
                         trace!(?endpoint_id, "Mdns Message::Timeout");
                         if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
                             senders_for_endpoint_id.remove(&id);
@@ -465,9 +472,10 @@ impl MdnsAddressLookup {
                             }
                         }
                     }
-                    Message::Subscribe(subscriber) => {
+                    ActorEvent::Control(Some(Message::Subscribe(subscriber, registered))) => {
                         trace!("Mdns Message::Subscribe");
                         subscribers.push(subscriber);
+                        let _ = registered.send(());
                     }
                 }
             }
@@ -485,30 +493,24 @@ impl MdnsAddressLookup {
     /// Subscribe to discovered endpoints.
     pub async fn subscribe(&self) -> impl Stream<Item = DiscoveryEvent> + Unpin + use<> {
         let (sender, recv) = mpsc::channel(20);
+        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
         let address_lookup_sender = self.sender.clone();
-        address_lookup_sender
-            .send(Message::Subscribe(sender))
+        if address_lookup_sender
+            .send(Message::Subscribe(sender, registered_tx))
             .await
-            .ok();
+            .is_ok()
+        {
+            let _ = registered_rx.await;
+        }
         tokio_stream::wrappers::ReceiverStream::new(recv)
     }
 
-    fn discovery_callback(
-        sender: mpsc::Sender<Message>,
-        spawn_rt: tokio::runtime::Handle,
-    ) -> DiscoveryCallback {
+    fn discovery_callback(sender: mpsc::UnboundedSender<(String, Peer)>) -> DiscoveryCallback {
         Box::new(move |endpoint_id: &str, peer: &Peer| {
             trace!(endpoint_id, ?peer, "Received peer information from Mdns");
-
-            let sender = sender.clone();
-            let endpoint_id = endpoint_id.to_string();
-            let peer = peer.clone();
-            spawn_rt.spawn(async move {
-                sender
-                    .send(Message::Discovered(endpoint_id, peer))
-                    .await
-                    .ok();
-            });
+            // Send synchronously so peer updates and expirations from swarm-discovery's single
+            // updater task reach the actor in callback order; ignore errors if the actor stopped.
+            let _ = sender.send((endpoint_id.to_string(), peer.clone()));
         })
     }
 
