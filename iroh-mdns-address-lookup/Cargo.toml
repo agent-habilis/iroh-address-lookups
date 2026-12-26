@@ -42,7 +42,7 @@ n0-watcher = "1"
 # The rev is the head of agent-habilis/swarm-discovery#1: a node that hears nothing
 # joins the multicast group again, and it announces a new record without a query.
 # Return to a crates.io version when a release holds both.
-swarm-discovery = { version = "=0.6.3", git = "https://github.com/agent-habilis/swarm-discovery", rev = "004453294610e701556c36de396854d321fa640d" }
+swarm-discovery = { version = "=0.6.3", git = "https://github.com/agent-habilis/swarm-discovery", rev = "dc836507dc09b8908b54303207cff5380f6b8f18" }
 tokio = { version = "1.49", features = ["rt", "sync"] }
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing = "0.1.44"
