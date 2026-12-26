@@ -389,6 +389,7 @@ impl MdnsAddressLookup {
                     discovered = discovery_rx.recv(), if discovery_open => {
                         ActorEvent::Discovery(discovered)
                     }
+                    _ = timeouts.join_next(), if !timeouts.is_empty() => continue,
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
                         address_lookup.remove_all();
