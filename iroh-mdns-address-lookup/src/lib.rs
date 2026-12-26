@@ -1175,27 +1175,29 @@ mod tests {
         where
             S: Stream<Item = DiscoveryEvent> + Unpin,
         {
-            let ids: BTreeSet<PublicKey> = peers.iter().map(|(id, _)| *id).collect();
-            for (_, encoded) in peers {
-                callback(encoded, peer_expired);
-            }
-            tokio::time::timeout(Duration::from_secs(10), async {
-                let mut count = 0usize;
-                while count < peers.len() {
-                    let event = sub
-                        .next()
-                        .await
-                        .std_context("subscriber closed while expiring batch")?;
-                    if let DiscoveryEvent::Expired { endpoint_id } = event
-                        && ids.contains(&endpoint_id)
-                    {
-                        count += 1;
-                    }
+            for part in peers.chunks(16) {
+                let ids: BTreeSet<PublicKey> = part.iter().map(|(id, _)| *id).collect();
+                for (_, encoded) in part {
+                    callback(encoded, peer_expired);
                 }
-                Ok::<_, Error>(())
-            })
-            .await
-            .std_context("timed out expiring batch")??;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut count = 0usize;
+                    while count < part.len() {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed while expiring batch")?;
+                        if let DiscoveryEvent::Expired { endpoint_id } = event
+                            && ids.contains(&endpoint_id)
+                        {
+                            count += 1;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+                .std_context("timed out expiring batch")??;
+            }
             Ok(())
         }
 
@@ -1219,6 +1221,7 @@ mod tests {
             let mut sub_seen = BTreeSet::new();
             let seen_barrier = tokio::time::timeout(Duration::from_secs(10), async {
                 let mut tick = tokio::time::interval(Duration::from_millis(50));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {
@@ -1462,7 +1465,9 @@ mod tests {
             }
 
             // Direction B: expiry followed by a new record must leave the peer present.
+            let mut dir_b_pairs = 0usize;
             for _ in 0..BATCHES {
+                dir_b_pairs += BATCH_SIZE;
                 let batch: Vec<(PublicKey, String)> = (0..BATCH_SIZE)
                     .map(|_| {
                         let id = SecretKey::from_bytes(&rng.random()).public();
@@ -1557,13 +1562,13 @@ mod tests {
                 expire_and_drain_sub(&mut callback, &peer_expired, &batch, &mut sub).await?;
             }
 
-            let total_pairs = BATCHES * BATCH_SIZE;
+            let dir_a_pairs = BATCHES * BATCH_SIZE;
             assert!(
                 expire_sub_swaps == 0
                     && resurrected == 0
                     && rejoin_sub_swaps == 0
                     && dropped_live == 0,
-                "callback expiry order swapped across {total_pairs} pairs each way: expire_sub_swaps={expire_sub_swaps}, resurrected={resurrected}, rejoin_sub_swaps={rejoin_sub_swaps}, dropped_live={dropped_live}"
+                "callback expiry order swapped across {dir_a_pairs} record-then-expiry and {dir_b_pairs} expiry-then-record pairs: expire_sub_swaps={expire_sub_swaps}, resurrected={resurrected}, rejoin_sub_swaps={rejoin_sub_swaps}, dropped_live={dropped_live}"
             );
             Ok(())
         }
