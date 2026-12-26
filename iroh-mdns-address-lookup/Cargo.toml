@@ -39,7 +39,7 @@ n0-watcher = "1"
 # git rev, not crates.io. 0.6.3 spins a 10 ms retry loop in updater.rs gc()
 # once the mDNS updater actor is gone
 # (rkuhn/swarm-discovery#28). Fixed in PR #27 on 2026-07-13, unreleased.
-# The rev is the head of agent-habilis/swarm-discovery#1: a node that hears nothing
+# The rev is the merge commit of agent-habilis/swarm-discovery#1 on `master`: a node that hears nothing
 # joins the multicast group again, and it announces a new record without a query.
 # Return to a crates.io version when a release holds both.
 swarm-discovery = { version = "=0.6.3", git = "https://github.com/agent-habilis/swarm-discovery", rev = "9389d2bbeffd117c622a2d22165515a91feba341" }
