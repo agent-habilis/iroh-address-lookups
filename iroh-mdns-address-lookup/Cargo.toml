@@ -30,8 +30,8 @@ futures-util = "0.3"
 # below stops satisfying the trait the forked Endpoint hands back (E0308). The
 # only other way to reconcile that is a [patch.crates-io] in every consumer's
 # workspace root, restated by hand and silently wrong when one drifts.
-iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac", default-features = false }
-iroh-base = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac", default-features = false, features = ["key"] }
+iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "fb171021dbdcfefa16abc29ff3dc8817a85fb442", default-features = false }
+iroh-base = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "fb171021dbdcfefa16abc29ff3dc8817a85fb442", default-features = false, features = ["key"] }
 n0-error = "1.0.0"
 n0-future = "0.3.2"
 n0-watcher = "1"
@@ -39,14 +39,16 @@ n0-watcher = "1"
 # git rev, not crates.io. 0.6.3 spins a 10 ms retry loop in updater.rs gc()
 # once the mDNS updater actor is gone
 # (rkuhn/swarm-discovery#28). Fixed in PR #27 on 2026-07-13, unreleased.
-# Return to a crates.io version at 0.6.4+.
-swarm-discovery = { version = "=0.6.3", git = "https://github.com/agent-habilis/swarm-discovery", rev = "b41dbcc431f419ad0cd91f786d4d7c71ec6be9ce" }
+# The rev is the merge commit of agent-habilis/swarm-discovery#1 on `master`: a node that hears nothing
+# joins the multicast group again, and it announces a new record without a query.
+# Return to a crates.io version when a release holds both.
+swarm-discovery = { version = "=0.6.3", git = "https://github.com/agent-habilis/swarm-discovery", rev = "9389d2bbeffd117c622a2d22165515a91feba341" }
 tokio = { version = "1.49", features = ["rt", "sync"] }
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
-iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac" }
+iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "fb171021dbdcfefa16abc29ff3dc8817a85fb442" }
 n0-tracing-test = "0.3"
 rand = "0.10"
 rand_chacha = "0.10"

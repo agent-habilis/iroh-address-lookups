@@ -1433,7 +1433,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac#6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac"
+source = "git+https://github.com/agent-habilis/iroh?rev=fb171021dbdcfefa16abc29ff3dc8817a85fb442#fb171021dbdcfefa16abc29ff3dc8817a85fb442"
 dependencies = [
  "backon",
  "blake3",
@@ -1483,7 +1483,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac#6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac"
+source = "git+https://github.com/agent-habilis/iroh?rev=fb171021dbdcfefa16abc29ff3dc8817a85fb442#fb171021dbdcfefa16abc29ff3dc8817a85fb442"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1501,7 +1501,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac#6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac"
+source = "git+https://github.com/agent-habilis/iroh?rev=fb171021dbdcfefa16abc29ff3dc8817a85fb442#fb171021dbdcfefa16abc29ff3dc8817a85fb442"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1592,7 +1592,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac#6e4db57bc5fdc6cd9b0ba66afa225625dd9033ac"
+source = "git+https://github.com/agent-habilis/iroh?rev=fb171021dbdcfefa16abc29ff3dc8817a85fb442#fb171021dbdcfefa16abc29ff3dc8817a85fb442"
 dependencies = [
  "blake3",
  "bytes",
@@ -3081,7 +3081,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swarm-discovery"
 version = "0.6.3"
-source = "git+https://github.com/agent-habilis/swarm-discovery?rev=b41dbcc431f419ad0cd91f786d4d7c71ec6be9ce#b41dbcc431f419ad0cd91f786d4d7c71ec6be9ce"
+source = "git+https://github.com/agent-habilis/swarm-discovery?rev=9389d2bbeffd117c622a2d22165515a91feba341#9389d2bbeffd117c622a2d22165515a91feba341"
 dependencies = [
  "acto",
  "hickory-proto",
