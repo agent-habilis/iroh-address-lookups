@@ -1047,5 +1047,504 @@ mod tests {
                     .build(endpoint_id)?,
             ))
         }
+
+        fn encode_endpoint_id(endpoint_id: &PublicKey) -> String {
+            data_encoding::BASE32_NOPAD
+                .encode(endpoint_id.as_bytes())
+                .to_ascii_lowercase()
+        }
+
+        fn make_manual_lookup(own_id: PublicKey) -> Result<(MdnsAddressLookup, DiscoveryCallback)> {
+            let mut captured = None;
+            let lookup =
+                MdnsAddressLookup::start(own_id, false, AddrFilter::default(), |callback, _| {
+                    captured = Some(callback);
+                    Ok(None)
+                })?;
+            let callback = captured.std_context("discovery callback was not created")?;
+            Ok((lookup, callback))
+        }
+
+        async fn capture_test_peers(tag: &str) -> Result<(Peer, Peer, Peer)> {
+            use std::net::Ipv4Addr;
+
+            let rt = tokio::runtime::Handle::current();
+            let service = format!("iroh-ord-{tag}-{}", std::process::id());
+            let loopback = vec![Ipv4Addr::LOCALHOST];
+            let (tx, mut rx) = mpsc::unbounded_channel::<Peer>();
+            let listener = Discoverer::new(service.clone(), "listener".to_string())
+                .with_cadence(Duration::from_millis(50))
+                .with_response_rate(2.5)
+                .with_ip_class(IpClass::V4Only)
+                .with_multicast_interfaces_v4(loopback.clone())
+                .with_callback(move |peer_id, peer| {
+                    if peer_id == "announcer" {
+                        let _ = tx.send(peer.clone());
+                    }
+                })
+                .spawn(&rt)
+                .std_context("spawn capture listener")?;
+            let announcer = Discoverer::new(service, "announcer".to_string())
+                .with_cadence(Duration::from_millis(50))
+                .with_response_rate(2.5)
+                .with_ip_class(IpClass::V4Only)
+                .with_multicast_interfaces_v4(loopback)
+                .with_addrs(11111, [IpAddr::V4(Ipv4Addr::UNSPECIFIED)])
+                .spawn(&rt)
+                .std_context("spawn capture announcer")?;
+
+            let capture_timeout = Duration::from_secs(10);
+            let peer_v1 = tokio::time::timeout(capture_timeout, async {
+                while let Some(peer) = rx.recv().await {
+                    if peer.addrs().iter().any(|(_, port)| *port == 11111) {
+                        return Ok::<_, Error>(peer);
+                    }
+                }
+                bail_any!("capture stream closed before peer_v1")
+            })
+            .await
+            .std_context("timed out capturing peer_v1")??;
+
+            announcer.remove_all();
+            announcer.add(22222, vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)]);
+
+            let peer_v2 = tokio::time::timeout(capture_timeout, async {
+                while let Some(peer) = rx.recv().await {
+                    if peer.addrs().iter().any(|(_, port)| *port == 22222)
+                        && !peer.addrs().iter().any(|(_, port)| *port == 11111)
+                    {
+                        return Ok::<_, Error>(peer);
+                    }
+                }
+                bail_any!("capture stream closed before peer_v2")
+            })
+            .await
+            .std_context("timed out capturing peer_v2")??;
+
+            drop(announcer);
+
+            let peer_expired = tokio::time::timeout(capture_timeout, async {
+                while let Some(peer) = rx.recv().await {
+                    if peer.is_expiry() {
+                        return Ok::<_, Error>(peer);
+                    }
+                }
+                bail_any!("capture stream closed before peer_expired")
+            })
+            .await
+            .std_context("timed out capturing peer_expired")??;
+
+            drop(listener);
+            Ok((peer_v1, peer_v2, peer_expired))
+        }
+
+        /// Expire `peers` via `callback` and drain their `Expired` events from `sub` so the actor
+        /// map stays small across batches.
+        async fn expire_and_drain_sub<S>(
+            callback: &mut DiscoveryCallback,
+            peer_expired: &Peer,
+            peers: &[(PublicKey, String)],
+            sub: &mut S,
+        ) -> Result
+        where
+            S: Stream<Item = DiscoveryEvent> + Unpin,
+        {
+            let ids: BTreeSet<PublicKey> = peers.iter().map(|(id, _)| *id).collect();
+            for (_, encoded) in peers {
+                callback(encoded, peer_expired);
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut count = 0usize;
+                while count < peers.len() {
+                    let event = sub
+                        .next()
+                        .await
+                        .std_context("subscriber closed while expiring batch")?;
+                    if let DiscoveryEvent::Expired { endpoint_id } = event
+                        && ids.contains(&endpoint_id)
+                    {
+                        count += 1;
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+            .std_context("timed out expiring batch")??;
+            Ok(())
+        }
+
+        /// Wait until all earlier `Message::Resolve` calls on `lookup` have been processed by the
+        /// actor, and drain the barrier events from `sub` so `sub` is empty on return.
+        async fn sync_actor_and_drain_sub<R, S>(
+            rng: &mut R,
+            lookup: &MdnsAddressLookup,
+            callback: &mut DiscoveryCallback,
+            peer_v1: &Peer,
+            peer_expired: &Peer,
+            sub: &mut S,
+        ) -> Result
+        where
+            R: CryptoRng + ?Sized,
+            S: Stream<Item = DiscoveryEvent> + Unpin,
+        {
+            let mut barrier_sub = lookup.subscribe().await;
+            let mut barrier_peers = Vec::new();
+            let mut barrier_ids = BTreeSet::new();
+            let seen_barrier = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let barrier_id = SecretKey::from_bytes(&rng.random()).public();
+                    let barrier_str = encode_endpoint_id(&barrier_id);
+                    barrier_ids.insert(barrier_id);
+                    callback(&barrier_str, peer_v1);
+                    barrier_peers.push((barrier_id, barrier_str));
+                    if let Ok(Some(DiscoveryEvent::Discovered { endpoint_info, .. })) =
+                        tokio::time::timeout(Duration::from_millis(50), barrier_sub.next()).await
+                        && barrier_ids.contains(&endpoint_info.endpoint_id)
+                    {
+                        return Ok::<_, Error>(endpoint_info.endpoint_id);
+                    }
+                }
+            })
+            .await
+            .std_context("timed out waiting for actor sync barrier")??;
+            drop(barrier_sub);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = sub
+                        .next()
+                        .await
+                        .std_context("subscriber closed while draining sync barrier")?;
+                    if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                        && endpoint_info.endpoint_id == seen_barrier
+                    {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            })
+            .await
+            .std_context("timed out draining sync barrier from subscriber")??;
+
+            expire_and_drain_sub(callback, peer_expired, &barrier_peers, sub).await?;
+            Ok(())
+        }
+
+        /// Updates emitted by the `swarm-discovery` callback for a peer reach the actor, its cache,
+        /// and its subscribers in callback order.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn mdns_callback_preserves_update_order() -> Result {
+            const BATCHES: usize = 200;
+            const BATCH_SIZE: usize = 8;
+
+            let (peer_v1, peer_v2, peer_expired) = capture_test_peers("upd").await?;
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let data_v1 = peer_to_discovery_item(&peer_v1, &own_id)
+                .endpoint_info()
+                .data
+                .clone();
+            let data_v2 = peer_to_discovery_item(&peer_v2, &own_id)
+                .endpoint_info()
+                .data
+                .clone();
+            assert_ne!(data_v1, data_v2);
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+            let mut sub_swaps = 0usize;
+            let mut cache_swaps = 0usize;
+
+            for _ in 0..BATCHES {
+                let batch: Vec<(PublicKey, String)> = (0..BATCH_SIZE)
+                    .map(|_| {
+                        let id = SecretKey::from_bytes(&rng.random()).public();
+                        let encoded = encode_endpoint_id(&id);
+                        (id, encoded)
+                    })
+                    .collect();
+
+                for (_, encoded) in &batch {
+                    callback(encoded, &peer_v1);
+                    callback(encoded, &peer_v2);
+                }
+
+                let mut seen: HashMap<PublicKey, Vec<EndpointData>> = HashMap::new();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut count = 0usize;
+                    while count < BATCH_SIZE * 2 {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed during update order test")?;
+                        if let DiscoveryEvent::Discovered { endpoint_info, .. } = event {
+                            seen.entry(endpoint_info.endpoint_id)
+                                .or_default()
+                                .push(endpoint_info.data);
+                            count += 1;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+                .std_context("timed out waiting for update batch")??;
+
+                for (id, _) in &batch {
+                    if seen.get(id).map(Vec::as_slice) != Some(&[data_v1.clone(), data_v2.clone()])
+                    {
+                        sub_swaps += 1;
+                    }
+                    let mut stream = lookup.resolve(*id).unwrap();
+                    let item = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                        .await
+                        .std_context("timed out resolving updated peer")?
+                        .std_context("resolve stream closed without item")??;
+                    if item.endpoint_info().data != data_v2 {
+                        cache_swaps += 1;
+                    }
+                }
+                expire_and_drain_sub(&mut callback, &peer_expired, &batch, &mut sub).await?;
+            }
+
+            let total_pairs = BATCHES * BATCH_SIZE;
+            assert!(
+                sub_swaps == 0 && cache_swaps == 0,
+                "callback update order swapped across {total_pairs} pairs: sub_swaps={sub_swaps}, cache_swaps={cache_swaps}"
+            );
+            Ok(())
+        }
+
+        /// Expirations and discoveries emitted by the `swarm-discovery` callback for a peer stay
+        /// ordered: a record followed by an expiry leaves the peer gone, and an expiry followed by
+        /// a record leaves the peer present with the new record.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn mdns_callback_preserves_expiry_order() -> Result {
+            use futures_util::FutureExt as _;
+
+            const BATCHES: usize = 100;
+            const BATCH_SIZE: usize = 8;
+
+            let (peer_v1, peer_v2, peer_expired) = capture_test_peers("exp").await?;
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(2u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let data_v2 = peer_to_discovery_item(&peer_v2, &own_id)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+            let mut expire_sub_swaps = 0usize;
+            let mut resurrected = 0usize;
+            let mut rejoin_sub_swaps = 0usize;
+            let mut dropped_live = 0usize;
+
+            // Direction A: record followed by expiry must leave the peer gone.
+            for _ in 0..BATCHES {
+                let batch: Vec<(PublicKey, String)> = (0..BATCH_SIZE)
+                    .map(|_| {
+                        let id = SecretKey::from_bytes(&rng.random()).public();
+                        let encoded = encode_endpoint_id(&id);
+                        (id, encoded)
+                    })
+                    .collect();
+                let batch_ids: BTreeSet<PublicKey> = batch.iter().map(|(id, _)| *id).collect();
+
+                for (_, encoded) in &batch {
+                    callback(encoded, &peer_v1);
+                    callback(encoded, &peer_expired);
+                }
+
+                // true = Discovered, false = Expired
+                let mut seen: HashMap<PublicKey, Vec<bool>> = HashMap::new();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut count = 0usize;
+                    while count < BATCH_SIZE * 2 {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed during record-then-expiry test")?;
+                        match event {
+                            DiscoveryEvent::Discovered { endpoint_info, .. }
+                                if batch_ids.contains(&endpoint_info.endpoint_id) =>
+                            {
+                                seen.entry(endpoint_info.endpoint_id)
+                                    .or_default()
+                                    .push(true);
+                                count += 1;
+                            }
+                            DiscoveryEvent::Expired { endpoint_id }
+                                if batch_ids.contains(&endpoint_id) =>
+                            {
+                                seen.entry(endpoint_id).or_default().push(false);
+                                count += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+                .std_context("timed out waiting for record-then-expiry batch")??;
+
+                for (id, _) in &batch {
+                    if seen.get(id).map(Vec::as_slice) != Some(&[true, false]) {
+                        expire_sub_swaps += 1;
+                    }
+                }
+
+                let mut pending_streams = Vec::new();
+                for (id, _) in &batch {
+                    let mut stream = lookup.resolve(*id).unwrap();
+                    if let Some(Some(Ok(_))) = stream.next().now_or_never() {
+                        resurrected += 1;
+                    } else {
+                        pending_streams.push(stream);
+                    }
+                }
+                sync_actor_and_drain_sub(
+                    &mut rng,
+                    &lookup,
+                    &mut callback,
+                    &peer_v1,
+                    &peer_expired,
+                    &mut sub,
+                )
+                .await?;
+                for mut stream in pending_streams {
+                    if let Some(Some(Ok(_))) = stream.next().now_or_never() {
+                        resurrected += 1;
+                    }
+                }
+            }
+
+            // Direction B: expiry followed by a new record must leave the peer present.
+            for _ in 0..BATCHES {
+                let batch: Vec<(PublicKey, String)> = (0..BATCH_SIZE)
+                    .map(|_| {
+                        let id = SecretKey::from_bytes(&rng.random()).public();
+                        let encoded = encode_endpoint_id(&id);
+                        (id, encoded)
+                    })
+                    .collect();
+                let batch_ids: BTreeSet<PublicKey> = batch.iter().map(|(id, _)| *id).collect();
+
+                for (_, encoded) in &batch {
+                    callback(encoded, &peer_v1);
+                }
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut count = 0usize;
+                    while count < BATCH_SIZE {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed while seeding expiry-then-record")?;
+                        if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                            && batch_ids.contains(&endpoint_info.endpoint_id)
+                        {
+                            count += 1;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+                .std_context("timed out seeding expiry-then-record batch")??;
+
+                for (_, encoded) in &batch {
+                    callback(encoded, &peer_expired);
+                    callback(encoded, &peer_v2);
+                }
+
+                let mut seen: HashMap<PublicKey, Vec<bool>> = HashMap::new();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut count = 0usize;
+                    while count < BATCH_SIZE * 2 {
+                        let event = sub
+                            .next()
+                            .await
+                            .std_context("subscriber closed during expiry-then-record test")?;
+                        match event {
+                            DiscoveryEvent::Discovered { endpoint_info, .. }
+                                if batch_ids.contains(&endpoint_info.endpoint_id) =>
+                            {
+                                seen.entry(endpoint_info.endpoint_id)
+                                    .or_default()
+                                    .push(true);
+                                count += 1;
+                            }
+                            DiscoveryEvent::Expired { endpoint_id }
+                                if batch_ids.contains(&endpoint_id) =>
+                            {
+                                seen.entry(endpoint_id).or_default().push(false);
+                                count += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+                .std_context("timed out waiting for expiry-then-record batch")??;
+
+                for (id, _) in &batch {
+                    if seen.get(id).map(Vec::as_slice) != Some(&[false, true]) {
+                        rejoin_sub_swaps += 1;
+                    }
+                }
+
+                let mut pending_streams = Vec::new();
+                for (id, _) in &batch {
+                    let mut stream = lookup.resolve(*id).unwrap();
+                    match stream.next().now_or_never() {
+                        Some(Some(Ok(item))) if item.endpoint_info().data == data_v2 => {}
+                        Some(_) => dropped_live += 1,
+                        None => pending_streams.push(stream),
+                    }
+                }
+                sync_actor_and_drain_sub(
+                    &mut rng,
+                    &lookup,
+                    &mut callback,
+                    &peer_v1,
+                    &peer_expired,
+                    &mut sub,
+                )
+                .await?;
+                for mut stream in pending_streams {
+                    match stream.next().now_or_never() {
+                        Some(Some(Ok(item))) if item.endpoint_info().data == data_v2 => {}
+                        _ => dropped_live += 1,
+                    }
+                }
+                expire_and_drain_sub(&mut callback, &peer_expired, &batch, &mut sub).await?;
+            }
+
+            let total_pairs = BATCHES * BATCH_SIZE;
+            assert!(
+                expire_sub_swaps == 0
+                    && resurrected == 0
+                    && rejoin_sub_swaps == 0
+                    && dropped_live == 0,
+                "callback expiry order swapped across {total_pairs} pairs each way: expire_sub_swaps={expire_sub_swaps}, resurrected={resurrected}, rejoin_sub_swaps={rejoin_sub_swaps}, dropped_live={dropped_live}"
+            );
+            Ok(())
+        }
+
+        /// Calling the discovery callback after the actor has stopped does not panic.
+        #[tokio::test]
+        async fn mdns_callback_after_actor_drop_does_not_panic() -> Result {
+            let (peer_v1, _, peer_expired) = capture_test_peers("drop").await?;
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let peer_id = SecretKey::from_bytes(&rng.random()).public();
+            let peer_str = encode_endpoint_id(&peer_id);
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            drop(lookup);
+            tokio::task::yield_now().await;
+
+            callback(&peer_str, &peer_v1);
+            callback(&peer_str, &peer_expired);
+            Ok(())
+        }
     }
 }
