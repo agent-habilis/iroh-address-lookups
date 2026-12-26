@@ -54,7 +54,7 @@
 //! [`AddrFilter`]: iroh::address_lookup::AddrFilter
 //! [`RelayUrl`]: iroh_base::RelayUrl
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -382,8 +382,13 @@ impl MdnsAddressLookup {
             > = HashMap::default();
             let mut timeouts = JoinSet::new();
             let mut discovery_open = true;
+            let mut received_discoveries: usize = 0;
+            let mut pending_resolves: VecDeque<PendingResolve> = VecDeque::new();
             loop {
-                trace!(?endpoint_addrs, "Mdns Service loop tick");
+                trace!(
+                    endpoint_count = endpoint_addrs.len(),
+                    "Mdns Service loop tick"
+                );
                 let event = tokio::select! {
                     msg = recv.recv() => ActorEvent::Control(msg),
                     discovered = discovery_rx.recv(), if discovery_open => {
@@ -435,54 +440,47 @@ impl MdnsAddressLookup {
                             &mut senders,
                             &mut subscribers,
                         );
+                        received_discoveries += 1;
+                        while pending_resolves
+                            .front()
+                            .is_some_and(|pending| pending.ready_at <= received_discoveries)
+                        {
+                            let Some(pending) = pending_resolves.pop_front() else {
+                                break;
+                            };
+                            serve_resolve(
+                                pending.target_id,
+                                pending.sender,
+                                &mut last_id,
+                                &endpoint_addrs,
+                                &mut senders,
+                                &task_sender,
+                                &mut timeouts,
+                            );
+                        }
                     }
                     ActorEvent::Control(Some(Message::Resolve(target_id, sender))) => {
                         if sender.is_closed() {
                             continue;
                         }
-                        if discovery_open {
-                            let queued = discovery_rx.len();
-                            for _ in 0..queued {
-                                match discovery_rx.try_recv() {
-                                    Ok((discovered_endpoint_id, peer_info)) => {
-                                        apply_discovery(
-                                            endpoint_id,
-                                            discovered_endpoint_id,
-                                            peer_info,
-                                            &mut endpoint_addrs,
-                                            &mut senders,
-                                            &mut subscribers,
-                                        );
-                                    }
-                                    Err(mpsc::error::TryRecvError::Empty) => break,
-                                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                                        trace!("Mdns discovery channel closed");
-                                        discovery_open = false;
-                                        break;
-                                    }
-                                }
-                            }
+                        let queued = discovery_rx.len();
+                        if queued == 0 {
+                            serve_resolve(
+                                target_id,
+                                sender,
+                                &mut last_id,
+                                &endpoint_addrs,
+                                &mut senders,
+                                &task_sender,
+                                &mut timeouts,
+                            );
+                        } else {
+                            pending_resolves.push_back(PendingResolve {
+                                ready_at: received_discoveries + queued,
+                                target_id,
+                                sender,
+                            });
                         }
-                        let id = last_id + 1;
-                        last_id = id;
-                        trace!(endpoint_id = ?target_id, "Mdns Message::SendAddrs");
-                        if let Some(peer_info) = endpoint_addrs.get(&target_id) {
-                            let item = peer_to_discovery_item(peer_info, &target_id);
-                            debug!(?item, "sending AddressLookupItem");
-                            if sender.send(Some(item)).is_err() {
-                                continue;
-                            }
-                        }
-                        senders.entry(target_id).or_default().insert(id, sender);
-                        let timeout_sender = task_sender.clone();
-                        timeouts.spawn(async move {
-                            time::sleep(LOOKUP_DURATION).await;
-                            trace!(endpoint_id = ?target_id, "resolution timeout");
-                            timeout_sender
-                                .send(Message::Timeout(target_id, id))
-                                .await
-                                .ok();
-                        });
                     }
                     ActorEvent::Control(Some(Message::Timeout(endpoint_id, id))) => {
                         trace!(?endpoint_id, "Mdns Message::Timeout");
@@ -576,6 +574,58 @@ impl MdnsAddressLookup {
         }
         addrs
     }
+}
+
+/// A resolve waiting for discovery records that were already queued when it arrived.
+///
+/// States:
+/// - `owed R`: queued behind `R` discovery records (`ready_at = received_discoveries + R`).
+/// - `served`: `received_discoveries >= ready_at`, served from the updated cache and registered for
+///   subsequent discoveries.
+/// - `reader gone`: receiver dropped before serving; skipped without registering or spawning a
+///   timeout.
+///
+/// Invariant: `received_discoveries + discovery_rx.len()` equals all records ever enqueued, so
+/// `ready_at` is monotonically non-decreasing in FIFO order and every owed record is received
+/// before `discovery_rx` closes (`None`).
+struct PendingResolve {
+    ready_at: usize,
+    target_id: EndpointId,
+    sender: watch::Sender<Option<AddressLookupItem>>,
+}
+
+fn serve_resolve(
+    target_id: EndpointId,
+    sender: watch::Sender<Option<AddressLookupItem>>,
+    last_id: &mut usize,
+    endpoint_addrs: &HashMap<PublicKey, PeerRecord>,
+    senders: &mut HashMap<PublicKey, HashMap<usize, watch::Sender<Option<AddressLookupItem>>>>,
+    task_sender: &mpsc::Sender<Message>,
+    timeouts: &mut JoinSet<()>,
+) {
+    if sender.is_closed() {
+        return;
+    }
+    let id = *last_id + 1;
+    *last_id = id;
+    trace!(endpoint_id = ?target_id, "Mdns Message::SendAddrs");
+    if let Some(peer_info) = endpoint_addrs.get(&target_id) {
+        let item = peer_to_discovery_item(peer_info, &target_id);
+        debug!(?item, "sending AddressLookupItem");
+        if sender.send(Some(item)).is_err() {
+            return;
+        }
+    }
+    senders.entry(target_id).or_default().insert(id, sender);
+    let timeout_sender = task_sender.clone();
+    timeouts.spawn(async move {
+        time::sleep(LOOKUP_DURATION).await;
+        trace!(endpoint_id = ?target_id, "resolution timeout");
+        timeout_sender
+            .send(Message::Timeout(target_id, id))
+            .await
+            .ok();
+    });
 }
 
 fn apply_discovery(
@@ -2162,6 +2212,407 @@ mod tests {
             assert!(
                 stale_updates == 0 && stale_expiries == 0,
                 "resolve read stale cached record before draining queued discovery updates: stale_updates={stale_updates}/{UPDATE_PEERS}, stale_expiries={stale_expiries}/{EXPIRY_PEERS}"
+            );
+            Ok(())
+        }
+
+        /// With a queued discovery backlog, a subscribe arriving after a resolve must register
+        /// before the actor finishes draining the backlog and serving the resolve.
+        #[tokio::test]
+        async fn mdns_subscribe_behind_resolve_registers_before_backlog_drains() -> Result {
+            use futures_util::FutureExt as _;
+
+            const BACKLOG: usize = 500;
+            let (peer_v1, _, _) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(21u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let peers: Vec<(EndpointId, String)> = (0..BACKLOG)
+                .map(|_| {
+                    let id = SecretKey::from_bytes(&rng.random()).public();
+                    let enc = encode_endpoint_id(&id);
+                    (id, enc)
+                })
+                .collect();
+            let target_id = peers[BACKLOG - 1].0;
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            tokio::task::yield_now().await;
+
+            for (_, enc) in &peers {
+                callback(enc, peer_v1.clone());
+            }
+            let mut stream = lookup.resolve(target_id).unwrap();
+            assert!(stream.next().now_or_never().is_none());
+
+            // Enqueue Subscribe behind Resolve; it must register before the 500-record backlog
+            // finishes draining and serves the resolve.
+            let mut sub = tokio::time::timeout(Duration::from_secs(2), lookup.subscribe())
+                .await
+                .std_context("timed out waiting for subscribe behind resolve")?;
+            assert!(
+                stream.next().now_or_never().is_none(),
+                "subscribe behind resolve must register before the backlog finishes draining"
+            );
+
+            // The subscriber must observe queued records from the backlog while it drains.
+            let first_event = tokio::time::timeout(Duration::from_secs(2), sub.next())
+                .await
+                .std_context("timed out waiting for backlog discovery on subscriber")?
+                .std_context("subscriber closed before observing backlog")?;
+            assert!(matches!(first_event, DiscoveryEvent::Discovered { .. }));
+
+            // The resolve still delivers its target record once its owed records are applied.
+            let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .std_context("timed out waiting for resolve after backlog")?
+                .std_context("resolve stream closed before delivering target")??;
+            assert_eq!(item.endpoint_info().endpoint_id, target_id);
+            Ok(())
+        }
+
+        /// Discovery records enqueued after a resolve arrives must not delay serving that resolve
+        /// beyond the records that were already queued when it arrived.
+        #[tokio::test]
+        async fn mdns_resolve_is_not_delayed_by_later_discoveries() -> Result {
+            use futures_util::FutureExt as _;
+
+            const INITIAL_FILLER: usize = 200;
+            const LATER_FILLER: usize = 500;
+            let (peer_v1, peer_v2, _) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(22u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let target_id = SecretKey::from_bytes(&rng.random()).public();
+            let target_enc = encode_endpoint_id(&target_id);
+            let data_v1 = peer_to_discovery_item(&peer_v1, &target_id)
+                .endpoint_info()
+                .data
+                .clone();
+            let data_v2 = peer_to_discovery_item(&peer_v2, &target_id)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let initial_fillers: Vec<String> = (0..INITIAL_FILLER)
+                .map(|_| encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public()))
+                .collect();
+            let later_fillers: Vec<String> = (0..LATER_FILLER)
+                .map(|_| encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public()))
+                .collect();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            tokio::task::yield_now().await;
+
+            for enc in &initial_fillers {
+                callback(enc, peer_v1.clone());
+            }
+            callback(&target_enc, peer_v1.clone());
+
+            let mut stream = lookup.resolve(target_id).unwrap();
+            assert!(stream.next().now_or_never().is_none());
+            // Waiting for Subscribe proves Message::Resolve has been accepted and recorded its
+            // owed count before any later records are pushed.
+            let _sub = tokio::time::timeout(Duration::from_secs(2), lookup.subscribe())
+                .await
+                .std_context("timed out waiting for subscribe barrier")?;
+
+            // Push many later records ending with v2 for target. If the resolve's target count
+            // grew or re-read len(), it would wait until v2 overwrote v1 in the cache.
+            for enc in &later_fillers {
+                callback(enc, peer_v1.clone());
+            }
+            callback(&target_enc, peer_v2);
+
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .std_context("timed out waiting for first resolve item")?
+                .std_context("resolve stream closed before first item")??;
+            assert_eq!(
+                first.endpoint_info().data,
+                data_v1,
+                "resolve must be served after its owed records and not delayed by later discoveries"
+            );
+
+            let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .std_context("timed out waiting for post-resolve update")?
+                .std_context("resolve stream closed before post-resolve update")??;
+            assert_eq!(second.endpoint_info().data, data_v2);
+            Ok(())
+        }
+
+        /// Dropping the discovery producer while records are queued and resolves are pending must
+        /// still serve every pending resolve once its owed records are received, and subsequent
+        /// resolves must serve from the cache without hanging.
+        #[tokio::test(start_paused = true)]
+        async fn mdns_pending_resolves_served_when_discovery_channel_closes() -> Result {
+            use futures_util::FutureExt as _;
+
+            const BACKLOG: usize = 200;
+            let (peer_v1, _, _) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(23u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let peers: Vec<(EndpointId, String)> = (0..BACKLOG)
+                .map(|_| {
+                    let id = SecretKey::from_bytes(&rng.random()).public();
+                    let enc = encode_endpoint_id(&id);
+                    (id, enc)
+                })
+                .collect();
+            let target_a = peers[50].0;
+            let target_b = peers[BACKLOG - 1].0;
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            tokio::task::yield_now().await;
+
+            for (_, enc) in &peers {
+                callback(enc, peer_v1.clone());
+            }
+            let mut stream_a = lookup.resolve(target_a).unwrap();
+            let mut stream_b = lookup.resolve(target_b).unwrap();
+            assert!(stream_a.next().now_or_never().is_none());
+            assert!(stream_b.next().now_or_never().is_none());
+
+            // Close discovery_tx while all 200 records are still queued and both resolves wait.
+            drop(callback);
+
+            let item_a = tokio::time::timeout(Duration::from_secs(2), stream_a.next())
+                .await
+                .std_context("timed out waiting for pending resolve A after channel close")?
+                .std_context("resolve A closed early")??;
+            assert_eq!(item_a.endpoint_info().endpoint_id, target_a);
+
+            let item_b = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+                .await
+                .std_context("timed out waiting for pending resolve B after channel close")?
+                .std_context("resolve B closed early")??;
+            assert_eq!(item_b.endpoint_info().endpoint_id, target_b);
+
+            // A new resolve after discovery closed must serve immediately from the cache.
+            let mut stream_c = lookup.resolve(target_b).unwrap();
+            let item_c = tokio::time::timeout(Duration::from_secs(2), stream_c.next())
+                .await
+                .std_context("timed out waiting for post-close resolve")?
+                .std_context("post-close resolve closed early")??;
+            assert_eq!(item_c.endpoint_info().endpoint_id, target_b);
+
+            tokio::time::sleep(LOOKUP_DURATION + Duration::from_secs(1)).await;
+            let _ = lookup.subscribe().await;
+            assert!(stream_a.next().await.is_none());
+            assert!(stream_b.next().await.is_none());
+            assert!(stream_c.next().await.is_none());
+            Ok(())
+        }
+
+        /// A pending resolve must respect an expiry inside its owed backlog (delivering no stale
+        /// cached record while staying open for a later discovery and closing on timeout), and a
+        /// pending resolve whose reader drops during the wait must be skipped cleanly.
+        #[tokio::test(start_paused = true)]
+        async fn mdns_pending_resolve_respects_owed_expiry_and_dropped_reader() -> Result {
+            use futures_util::FutureExt as _;
+
+            const FILLER: usize = 300;
+            let (peer_v1, peer_v2, peer_expired) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(24u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let peer_a = SecretKey::from_bytes(&rng.random()).public();
+            let peer_a_enc = encode_endpoint_id(&peer_a);
+            let peer_b = SecretKey::from_bytes(&rng.random()).public();
+            let peer_b_enc = encode_endpoint_id(&peer_b);
+            let data_v2 = peer_to_discovery_item(&peer_v2, &peer_a)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+
+            // Seed peer_a with v1 in cache, then drop sub before pushing the backlog so the
+            // 20-item subscriber channel cannot drop the expiry notification.
+            callback(&peer_a_enc, peer_v1.clone());
+            loop {
+                let ev = sub.next().await.std_context("sub closed seeding peer_a")?;
+                if let DiscoveryEvent::Discovered { endpoint_info, .. } = ev
+                    && endpoint_info.endpoint_id == peer_a
+                {
+                    break;
+                }
+            }
+            drop(sub);
+
+            // Queue filler + expiry of peer_a, then resolve peer_a while the expiry is owed.
+            for _ in 0..FILLER {
+                let enc = encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public());
+                callback(&enc, peer_v1.clone());
+            }
+            callback(&peer_a_enc, peer_expired);
+            let mut stream_a = lookup.resolve(peer_a).unwrap();
+            assert!(stream_a.next().now_or_never().is_none());
+
+            // Use a barrier peer resolved after the expiry while actively polling stream_a,
+            // so serving stream_a from the cache before the owed expiry is processed delivers
+            // v1 immediately instead of being cleared before stream_a is polled.
+            let barrier_1 = SecretKey::from_bytes(&rng.random()).public();
+            callback(&encode_endpoint_id(&barrier_1), peer_v1.clone());
+            let mut barrier_1_stream = lookup.resolve(barrier_1).unwrap();
+            tokio::select! {
+                biased;
+                item = stream_a.next() => {
+                    panic!(
+                        "pending resolve must not yield a record expired in its owed backlog: {item:?}"
+                    );
+                }
+                barrier = tokio::time::timeout(Duration::from_secs(2), barrier_1_stream.next()) => {
+                    let _ = barrier
+                        .std_context("timed out waiting for expiry barrier")?
+                        .std_context("barrier 1 closed early")??;
+                }
+            }
+
+            // Must not yield stale cached v1 and must stay open for v2.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), stream_a.next())
+                    .await
+                    .is_err(),
+                "pending resolve must not yield a record expired in its owed backlog"
+            );
+            callback(&peer_a_enc, peer_v2.clone());
+            let item_a = tokio::time::timeout(Duration::from_secs(2), stream_a.next())
+                .await
+                .std_context("timed out waiting for post-expiry discovery on pending resolve")?
+                .std_context("pending resolve closed before post-expiry discovery")??;
+            assert_eq!(item_a.endpoint_info().data, data_v2);
+
+            // Queue another backlog without peer_b, enqueue a pending resolve for peer_b, drop
+            // its reader while pending, wait for the backlog to finish, and verify a later peer_b
+            // discovery reaches a subscriber (proving peer_b was not registered in senders).
+            for _ in 0..FILLER {
+                let enc = encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public());
+                callback(&enc, peer_v1.clone());
+            }
+            let mut stream_b = lookup.resolve(peer_b).unwrap();
+            assert!(stream_b.next().now_or_never().is_none());
+            let _ = lookup.subscribe().await;
+            drop(stream_b);
+
+            let barrier_2 = SecretKey::from_bytes(&rng.random()).public();
+            callback(&encode_endpoint_id(&barrier_2), peer_v1);
+            let mut barrier_2_stream = lookup.resolve(barrier_2).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), barrier_2_stream.next())
+                .await
+                .std_context("timed out waiting for drop barrier")?
+                .std_context("barrier 2 closed early")??;
+
+            let mut sub_b = lookup.subscribe().await;
+            callback(&peer_b_enc, peer_v2);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let ev = sub_b
+                        .next()
+                        .await
+                        .std_context("sub closed waiting for peer_b")?;
+                    if let DiscoveryEvent::Discovered { endpoint_info, .. } = ev
+                        && endpoint_info.endpoint_id == peer_b
+                    {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            })
+            .await
+            .std_context(
+                "timed out waiting for peer_b on subscriber after dropped pending resolve",
+            )??;
+
+            // Timeout still closes stream_a cleanly after LOOKUP_DURATION.
+            tokio::time::sleep(LOOKUP_DURATION + Duration::from_secs(1)).await;
+            let _ = lookup.subscribe().await;
+            assert!(
+                stream_a.next().await.is_none(),
+                "pending resolve stream must close after LOOKUP_DURATION"
+            );
+            Ok(())
+        }
+
+        /// Two pending resolves arriving behind different backlogs must each be served at their
+        /// own owed count in order, neither prematurely nor stalled past its count.
+        #[tokio::test]
+        async fn mdns_two_pending_resolves_served_at_own_backlog_counts() -> Result {
+            use futures_util::FutureExt as _;
+
+            const FIRST_BACKLOG: usize = 250;
+            const SECOND_BACKLOG: usize = 300;
+            let (peer_v1, peer_v2, _) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(25u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let target_1 = SecretKey::from_bytes(&rng.random()).public();
+            let target_1_enc = encode_endpoint_id(&target_1);
+            let target_2 = SecretKey::from_bytes(&rng.random()).public();
+            let target_2_enc = encode_endpoint_id(&target_2);
+            let data_v1 = peer_to_discovery_item(&peer_v1, &target_1)
+                .endpoint_info()
+                .data
+                .clone();
+            let data_v2 = peer_to_discovery_item(&peer_v2, &target_2)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let first_fillers: Vec<String> = (0..FIRST_BACKLOG)
+                .map(|_| encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public()))
+                .collect();
+            let second_fillers: Vec<String> = (0..SECOND_BACKLOG)
+                .map(|_| encode_endpoint_id(&SecretKey::from_bytes(&rng.random()).public()))
+                .collect();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+
+            // Seed target_2 with stale v1 in cache so serving resolve 2 early with resolve 1
+            // would yield stale v1 instead of queued v2.
+            callback(&target_2_enc, peer_v1.clone());
+            loop {
+                let ev = sub
+                    .next()
+                    .await
+                    .std_context("sub closed seeding target_2")?;
+                if let DiscoveryEvent::Discovered { endpoint_info, .. } = ev
+                    && endpoint_info.endpoint_id == target_2
+                {
+                    break;
+                }
+            }
+            drop(sub);
+
+            // Queue first backlog ending in target_1: v1, enqueue resolve 1, confirm accepted.
+            for enc in &first_fillers {
+                callback(enc, peer_v1.clone());
+            }
+            callback(&target_1_enc, peer_v1.clone());
+            let mut stream_1 = lookup.resolve(target_1).unwrap();
+            assert!(stream_1.next().now_or_never().is_none());
+            let _ = lookup.subscribe().await;
+
+            // Queue second backlog ending in target_2: v2, enqueue resolve 2.
+            for enc in &second_fillers {
+                callback(enc, peer_v1.clone());
+            }
+            callback(&target_2_enc, peer_v2);
+            let mut stream_2 = lookup.resolve(target_2).unwrap();
+            assert!(stream_2.next().now_or_never().is_none());
+
+            let item_1 = tokio::time::timeout(Duration::from_secs(2), stream_1.next())
+                .await
+                .std_context("timed out waiting for resolve 1")?
+                .std_context("resolve 1 closed early")??;
+            assert_eq!(item_1.endpoint_info().data, data_v1);
+
+            let item_2 = tokio::time::timeout(Duration::from_secs(2), stream_2.next())
+                .await
+                .std_context("timed out waiting for resolve 2")?
+                .std_context("resolve 2 closed early")??;
+            assert_eq!(
+                item_2.endpoint_info().data,
+                data_v2,
+                "resolve 2 must wait for its own backlog count rather than serving with resolve 1"
             );
             Ok(())
         }
