@@ -250,6 +250,9 @@ pub enum DiscoveryEvent {
     },
 }
 
+/// Callback passed to `swarm-discovery` for peer updates and expirations.
+type DiscoveryCallback = Box<dyn FnMut(&str, &Peer) + Send + 'static>;
+
 impl MdnsAddressLookup {
     /// Returns a [`MdnsAddressLookupBuilder`] used to construct [`MdnsAddressLookup`].
     pub fn builder() -> MdnsAddressLookupBuilder {
@@ -272,18 +275,34 @@ impl MdnsAddressLookup {
         service_name: String,
         filter: AddrFilter,
     ) -> Result<Self, AddressLookupBuilderError> {
+        Self::start(endpoint_id, advertise, filter, |callback, rt| {
+            Self::spawn_discoverer(
+                endpoint_id,
+                advertise,
+                callback,
+                BTreeSet::new(),
+                service_name,
+                rt,
+            )
+            .map(Some)
+        })
+    }
+
+    fn start(
+        endpoint_id: EndpointId,
+        advertise: bool,
+        filter: AddrFilter,
+        make_discoverer: impl FnOnce(
+            DiscoveryCallback,
+            &tokio::runtime::Handle,
+        ) -> Result<Option<DropGuard>, AddressLookupBuilderError>,
+    ) -> Result<Self, AddressLookupBuilderError> {
         debug!("Creating new Mdns service");
         let (send, mut recv) = mpsc::channel(64);
         let task_sender = send.clone();
         let rt = tokio::runtime::Handle::current();
-        let address_lookup = MdnsAddressLookup::spawn_discoverer(
-            endpoint_id,
-            advertise,
-            task_sender.clone(),
-            BTreeSet::new(),
-            service_name,
-            &rt,
-        )?;
+        let callback = Self::discovery_callback(task_sender.clone(), rt.clone());
+        let address_lookup = make_discoverer(callback, &rt)?;
 
         let local_addrs: Watchable<Option<EndpointData>> = Watchable::default();
         let mut addrs_change = local_addrs.watch();
@@ -304,6 +323,9 @@ impl MdnsAddressLookup {
                     }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
+                        let Some(address_lookup) = address_lookup.as_ref() else {
+                            continue;
+                        };
                         address_lookup.remove_all();
 
                         // apply user-supplied filter
@@ -331,7 +353,9 @@ impl MdnsAddressLookup {
                         error!("Mdns channel closed");
                         error!("closing Mdns");
                         timeouts.abort_all();
-                        address_lookup.remove_all();
+                        if let Some(address_lookup) = address_lookup {
+                            address_lookup.remove_all();
+                        }
                         return;
                     }
                     Some(msg) => msg,
@@ -469,16 +493,11 @@ impl MdnsAddressLookup {
         tokio_stream::wrappers::ReceiverStream::new(recv)
     }
 
-    fn spawn_discoverer(
-        endpoint_id: PublicKey,
-        advertise: bool,
+    fn discovery_callback(
         sender: mpsc::Sender<Message>,
-        socketaddrs: BTreeSet<SocketAddr>,
-        service_name: String,
-        rt: &tokio::runtime::Handle,
-    ) -> Result<DropGuard, AddressLookupBuilderError> {
-        let spawn_rt = rt.clone();
-        let callback = move |endpoint_id: &str, peer: &Peer| {
+        spawn_rt: tokio::runtime::Handle,
+    ) -> DiscoveryCallback {
+        Box::new(move |endpoint_id: &str, peer: &Peer| {
             trace!(endpoint_id, ?peer, "Received peer information from Mdns");
 
             let sender = sender.clone();
@@ -490,7 +509,17 @@ impl MdnsAddressLookup {
                     .await
                     .ok();
             });
-        };
+        })
+    }
+
+    fn spawn_discoverer(
+        endpoint_id: PublicKey,
+        advertise: bool,
+        callback: DiscoveryCallback,
+        socketaddrs: BTreeSet<SocketAddr>,
+        service_name: String,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<DropGuard, AddressLookupBuilderError> {
         let endpoint_id_str = data_encoding::BASE32_NOPAD
             .encode(endpoint_id.as_bytes())
             .to_ascii_lowercase();
