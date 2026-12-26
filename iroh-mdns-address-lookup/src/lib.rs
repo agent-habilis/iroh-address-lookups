@@ -608,6 +608,11 @@ fn apply_discovery(
             "removing endpoint from Mdns address book"
         );
         endpoint_addrs.remove(&discovered_endpoint_id);
+        if let Some(senders_for_peer) = senders.get(&discovered_endpoint_id) {
+            for sender in senders_for_peer.values() {
+                sender.send_replace(None);
+            }
+        }
         subscribers.send(DiscoveryEvent::Expired {
             endpoint_id: discovered_endpoint_id,
         });
@@ -1965,6 +1970,88 @@ mod tests {
             assert!(
                 stream.next().await.is_none(),
                 "resolve stream must end after delivering the unseen record on timeout"
+            );
+            Ok(())
+        }
+
+        /// When a peer expires before a registered resolve stream reads the prior record, the
+        /// expired record is cleared and not yielded, while the stream stays registered to deliver
+        /// a subsequent discovery.
+        #[tokio::test(start_paused = true)]
+        async fn mdns_resolve_clears_unseen_record_on_expiry_and_delivers_next() -> Result {
+            use futures_util::FutureExt as _;
+
+            let (peer_v1, peer_v2, peer_expired) = test_peer_records();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11u64);
+            let own_id = SecretKey::from_bytes(&rng.random()).public();
+            let peer_id = SecretKey::from_bytes(&rng.random()).public();
+            let encoded = encode_endpoint_id(&peer_id);
+            let data_v2 = peer_to_discovery_item(&peer_v2, &peer_id)
+                .endpoint_info()
+                .data
+                .clone();
+
+            let (lookup, mut callback) = make_manual_lookup(own_id)?;
+            let mut sub = lookup.subscribe().await;
+            let mut stream = lookup.resolve(peer_id).unwrap();
+
+            // Register `Message::Resolve` before any discovery arrives.
+            assert!(stream.next().now_or_never().is_none());
+            let _ = lookup.subscribe().await;
+
+            // Emit v1 without polling `stream`, confirm the actor processed it via a FIFO barrier,
+            // then expire the peer and wait for `Expired` on the subscriber.
+            callback(&encoded, peer_v1.clone());
+            let barrier_id = SecretKey::from_bytes(&rng.random()).public();
+            let barrier_encoded = encode_endpoint_id(&barrier_id);
+            callback(&barrier_encoded, peer_v1);
+            loop {
+                let event = sub
+                    .next()
+                    .await
+                    .std_context("subscriber closed before discovery barrier")?;
+                if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                    && endpoint_info.endpoint_id == barrier_id
+                {
+                    break;
+                }
+            }
+
+            callback(&encoded, peer_expired);
+            loop {
+                let event = sub
+                    .next()
+                    .await
+                    .std_context("subscriber closed before peer expiry")?;
+                if let DiscoveryEvent::Expired { endpoint_id } = event
+                    && endpoint_id == peer_id
+                {
+                    break;
+                }
+            }
+
+            // Polling now must yield no expired v1 item and must not close the stream.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), stream.next())
+                    .await
+                    .is_err(),
+                "resolve stream must not yield an unread pre-expiry record or close after expiry"
+            );
+
+            // A subsequent discovery must still be delivered on the same resolve stream.
+            callback(&encoded, peer_v2);
+            let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .std_context("timed out waiting for post-expiry discovery")?
+                .std_context("resolve stream closed before post-expiry discovery")??;
+            assert_eq!(item.endpoint_info().data, data_v2);
+
+            // Once `LOOKUP_DURATION` elapses, the resolve stream closes cleanly.
+            tokio::time::sleep(LOOKUP_DURATION + Duration::from_secs(1)).await;
+            let _ = lookup.subscribe().await;
+            assert!(
+                stream.next().await.is_none(),
+                "resolve stream must close after LOOKUP_DURATION"
             );
             Ok(())
         }
