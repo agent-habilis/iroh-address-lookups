@@ -918,6 +918,92 @@ mod tests {
             Ok(())
         }
 
+        /// A resolve answers with the last record of a peer.
+        #[tokio::test]
+        #[traced_test]
+        async fn mdns_resolve_returns_latest_record_after_update() -> Result {
+            const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+            let service = format!("iroh-test-upd-{}", std::process::id());
+            let id_a = SecretKey::from_bytes(&rng.random()).public();
+            let mdns_a = MdnsAddressLookup::builder()
+                .service_name(service.clone())
+                .advertise(false)
+                .build(id_a)?;
+            let id_b = SecretKey::from_bytes(&rng.random()).public();
+            let mdns_b = MdnsAddressLookup::builder()
+                .service_name(service)
+                .advertise(true)
+                .build(id_b)?;
+
+            let data_a =
+                EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:11111".parse().unwrap())]);
+            let data_b =
+                EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:22222".parse().unwrap())]);
+
+            let mut events = mdns_a.subscribe().await;
+            mdns_b.publish(&data_a);
+
+            // One outer time limit across both discovery phases; refreshes of the old record
+            // may arrive between the two publishes and are skipped until the new record arrives.
+            let discovered_update = tokio::time::timeout(UPDATE_TIMEOUT, async {
+                loop {
+                    let event = events
+                        .next()
+                        .await
+                        .std_context("discovery stream closed before initial record")?;
+                    if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                        && endpoint_info.endpoint_id == id_b
+                        && endpoint_info.data == data_a
+                    {
+                        break;
+                    }
+                }
+
+                mdns_b.publish(&data_b);
+
+                loop {
+                    let event = events
+                        .next()
+                        .await
+                        .std_context("discovery stream closed before updated record")?;
+                    if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                        && endpoint_info.endpoint_id == id_b
+                        && endpoint_info.data == data_b
+                    {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            })
+            .await;
+
+            match discovered_update {
+                Ok(res) => res?,
+                Err(_) => bail_any!("timed out waiting for discovery of the updated record"),
+            }
+
+            let mut stream = mdns_a.resolve(id_b).unwrap();
+            let item = match tokio::time::timeout(UPDATE_TIMEOUT, stream.next()).await {
+                Ok(Some(res)) => res?,
+                Ok(None) => bail_any!("resolve stream closed without an item"),
+                Err(_) => bail_any!("timed out waiting for resolve answer"),
+            };
+
+            assert_eq!(
+                item.endpoint_info().data,
+                data_b,
+                "resolve answered with a stale record instead of the latest record"
+            );
+            assert_ne!(
+                item.endpoint_info().data,
+                data_a,
+                "resolve answered with the old record"
+            );
+
+            Ok(())
+        }
+
         fn make_address_lookup<R: CryptoRng + ?Sized>(
             rng: &mut R,
             advertise: bool,
