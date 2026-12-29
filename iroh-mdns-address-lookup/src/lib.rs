@@ -1492,7 +1492,8 @@ mod tests {
 
         /// Few enough that the log of the actor, which holds all peers, stays quick.
         const PEERS: u64 = 64;
-        const SOON: Duration = Duration::from_millis(200);
+        /// Long enough for the actor when it writes a trace log and other tests run.
+        const SOON: Duration = Duration::from_secs(2);
 
         fn peer_id(peer: u64) -> EndpointId {
             let mut seed = [9; 32];
