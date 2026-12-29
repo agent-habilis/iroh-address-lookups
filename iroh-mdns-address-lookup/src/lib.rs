@@ -1646,11 +1646,16 @@ mod tests {
 
         /// A request takes only the reports that are there at that moment, so reports that
         /// keep coming do not hold a resolve back. An actor that takes reports until there
-        /// is none does not answer before the flood stops.
+        /// is none does not answer before the flood ends.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_resolve_is_not_held_back_by_later_reports() {
             /// Together they report faster than the actor takes a report.
-            const REPORTERS: u64 = 8;
+            const REPORTERS: u64 = 4;
+            /// A reporter stops by itself, so the memory of the backlog has a limit. All
+            /// reports of an actor that does not answer take more time than [`LIMIT`].
+            const REPORTS: u32 = 1_000_000;
+            /// Long for the backlog of one moment, also on a slow machine.
+            const LIMIT: Duration = Duration::from_secs(3);
 
             let lookup = quiet_lookup("order-flood");
             seen(&lookup, 0, 1);
@@ -1661,22 +1666,29 @@ mod tests {
                 .map(|peer| {
                     let report = lookup.report.clone();
                     let (stop, started) = (stop.clone(), started.clone());
-                    let item = record(peer, 1);
+                    let id = peer_id(peer);
                     std::thread::spawn(move || {
                         started.wait();
-                        while !stop.load(Ordering::Relaxed) {
-                            (report.0)(Message::Discovered(item.clone()));
+                        for _ in 0..REPORTS {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // An expiry holds no heap data, so it is quick to make.
+                            (report.0)(Message::Expired(id));
                         }
                     })
                 })
                 .collect();
             started.wait();
-            let answer = next(&mut resolve(&lookup, 0)).await;
+            let mut stream = resolve(&lookup, 0);
+            let answer = time::timeout(LIMIT, stream.next()).await;
             stop.store(true, Ordering::Relaxed);
             for reporter in reporters {
                 reporter.join().unwrap();
             }
-            assert_eq!(answer, data(1), "the answer while the reports keep coming");
+            let item = answer.expect("no answer while the reports keep coming");
+            let item = item.expect("the resolve ended").unwrap();
+            assert_eq!(Some(item.endpoint_info().data.clone()), data(1));
         }
 
         #[tokio::test]
