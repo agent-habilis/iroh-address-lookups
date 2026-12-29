@@ -1485,6 +1485,11 @@ mod tests {
     /// The order of the records of a peer, from the discoverer callback to a resolve. The tests
     /// call what the callback calls.
     mod record_order {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
         use futures_util::future::join_all;
         use n0_future::StreamExt;
 
@@ -1637,6 +1642,41 @@ mod tests {
                 missing += u64::from(cached.await.unwrap().is_none());
             }
             assert_eq!(missing, 0, "of {PEERS} requests, ran before their record");
+        }
+
+        /// A request takes only the reports that are there at that moment, so reports that
+        /// keep coming do not hold a resolve back. An actor that takes reports until there
+        /// is none does not answer before the flood stops.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_resolve_is_not_held_back_by_later_reports() {
+            /// Together they report faster than the actor takes a report.
+            const REPORTERS: u64 = 8;
+
+            let lookup = quiet_lookup("order-flood");
+            seen(&lookup, 0, 1);
+            settle().await;
+            let stop = Arc::new(AtomicBool::new(false));
+            let started = Arc::new(Barrier::new(REPORTERS as usize + 1));
+            let reporters: Vec<_> = (1..=REPORTERS)
+                .map(|peer| {
+                    let report = lookup.report.clone();
+                    let (stop, started) = (stop.clone(), started.clone());
+                    let item = record(peer, 1);
+                    std::thread::spawn(move || {
+                        started.wait();
+                        while !stop.load(Ordering::Relaxed) {
+                            (report.0)(Message::Discovered(item.clone()));
+                        }
+                    })
+                })
+                .collect();
+            started.wait();
+            let answer = next(&mut resolve(&lookup, 0)).await;
+            stop.store(true, Ordering::Relaxed);
+            for reporter in reporters {
+                reporter.join().unwrap();
+            }
+            assert_eq!(answer, data(1), "the answer while the reports keep coming");
         }
 
         #[tokio::test]
