@@ -107,6 +107,31 @@ pub struct MdnsAddressLookup {
     advertise: bool,
     /// When `local_addrs` changes, we re-publish our info.
     local_addrs: Watchable<Option<EndpointData>>,
+    /// What the discoverer callback calls, for the tests to call as it does.
+    #[cfg(test)]
+    report: Report,
+}
+
+/// Hands one record or expiry of the discoverer callback to the actor.
+#[derive(Clone)]
+struct Report(Arc<dyn Fn(Message) + Send + Sync>);
+
+impl std::fmt::Debug for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Report")
+    }
+}
+
+impl Report {
+    fn new(sender: mpsc::Sender<Message>, rt: &tokio::runtime::Handle) -> Self {
+        let rt = rt.clone();
+        Self(Arc::new(move |message| {
+            let sender = sender.clone();
+            rt.spawn(async move {
+                sender.send(message).await.ok();
+            });
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -563,10 +588,13 @@ impl MdnsAddressLookup {
         let (send, mut recv) = mpsc::channel(64);
         let task_sender = send.clone();
         let rt = tokio::runtime::Handle::current();
+        let report = Report::new(task_sender.clone(), &rt);
+        #[cfg(test)]
+        let test_report = report.clone();
         let address_lookup = MdnsAddressLookup::spawn_discoverer(
             endpoint_id,
             advertise,
-            task_sender.clone(),
+            report,
             BTreeSet::new(),
             service_name,
             cadence,
@@ -725,6 +753,8 @@ impl MdnsAddressLookup {
             sender: send,
             advertise,
             local_addrs,
+            #[cfg(test)]
+            report: test_report,
         })
     }
 
@@ -742,13 +772,12 @@ impl MdnsAddressLookup {
     fn spawn_discoverer(
         endpoint_id: PublicKey,
         advertise: bool,
-        sender: mpsc::Sender<Message>,
+        report: Report,
         socketaddrs: BTreeSet<SocketAddr>,
         service_name: String,
         cadence: Duration,
         rt: &tokio::runtime::Handle,
     ) -> Result<DropGuard, AddressLookupBuilderError> {
-        let spawn_rt = rt.clone();
         let callback = move |endpoint_id: &str, peer: &Peer| {
             trace!(endpoint_id, ?peer, "Received peer information from Mdns");
 
@@ -767,10 +796,7 @@ impl MdnsAddressLookup {
             } else {
                 Message::Discovered(peer_to_discovery_item(peer, &endpoint_id))
             };
-            let sender = sender.clone();
-            spawn_rt.spawn(async move {
-                sender.send(message).await.ok();
-            });
+            (report.0)(message);
         };
         let endpoint_id_str = data_encoding::BASE32_NOPAD
             .encode(endpoint_id.as_bytes())
@@ -1425,6 +1451,181 @@ mod tests {
         }
     }
 
+    /// The order of the records of a peer, from the discoverer callback to a resolve. The tests
+    /// call what the callback calls.
+    mod record_order {
+        use futures_util::future::join_all;
+        use n0_future::StreamExt;
+
+        use super::{super::*, quiet_lookup};
+
+        const PEERS: u64 = 1600;
+        const SOON: Duration = Duration::from_millis(200);
+
+        fn peer_id(peer: u64) -> EndpointId {
+            let mut seed = [9; 32];
+            seed[..8].copy_from_slice(&peer.to_le_bytes());
+            iroh_base::SecretKey::from_bytes(&seed).public()
+        }
+
+        fn record(peer: u64, port: u16) -> AddressLookupItem {
+            let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
+                ([192, 168, 1, 8], port).into(),
+            )]);
+            AddressLookupItem::new(EndpointInfo::from_parts(peer_id(peer), data), NAME, None)
+        }
+
+        fn seen(lookup: &MdnsAddressLookup, peer: u64, port: u16) {
+            (lookup.report.0)(Message::Discovered(record(peer, port)));
+        }
+
+        fn expired(lookup: &MdnsAddressLookup, peer: u64) {
+            (lookup.report.0)(Message::Expired(peer_id(peer)));
+        }
+
+        type Resolved = BoxStream<Result<AddressLookupItem, AddressLookupError>>;
+
+        fn resolve(lookup: &MdnsAddressLookup, peer: u64) -> Resolved {
+            lookup.resolve(peer_id(peer)).unwrap()
+        }
+
+        /// The next record of a resolve within [`SOON`], if it has one.
+        async fn next(stream: &mut Resolved) -> Option<EndpointData> {
+            let item = time::timeout(SOON, stream.next()).await.ok()??;
+            Some(item.unwrap().endpoint_info().data.clone())
+        }
+
+        fn data(port: u16) -> Option<EndpointData> {
+            Some(record(0, port).endpoint_info().data.clone())
+        }
+
+        /// Lets the actor take what was reported.
+        async fn settle() {
+            time::sleep(Duration::from_millis(500)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_records_of_a_peer_arrive_in_callback_order() {
+            let lookup = quiet_lookup("order-records");
+            for peer in 0..PEERS {
+                seen(&lookup, peer, 1);
+                seen(&lookup, peer, 2);
+            }
+            settle().await;
+            let last = join_all((0..PEERS).map(|peer| {
+                let mut stream = resolve(&lookup, peer);
+                async move { next(&mut stream).await }
+            }))
+            .await;
+            let swapped = last.iter().filter(|item| **item != data(2)).count();
+            assert_eq!(
+                swapped, 0,
+                "of {PEERS} peers, resolve did not answer the last record"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_record_and_an_expiry_arrive_in_callback_order() {
+            let lookup = quiet_lookup("order-expiry");
+            // Even peers end with an expiry, odd peers with a record.
+            for peer in 0..PEERS {
+                if peer % 2 == 0 {
+                    seen(&lookup, peer, 1);
+                    expired(&lookup, peer);
+                } else {
+                    expired(&lookup, peer);
+                    seen(&lookup, peer, 2);
+                }
+            }
+            settle().await;
+            let last = join_all((0..PEERS).map(|peer| {
+                let mut stream = resolve(&lookup, peer);
+                async move { next(&mut stream).await }
+            }))
+            .await;
+            let back = last.iter().step_by(2).filter(|item| item.is_some()).count();
+            let lost = last.iter().skip(1).step_by(2);
+            let lost = lost.filter(|item| **item != data(2)).count();
+            assert_eq!(
+                (back, lost),
+                (0, 0),
+                "(gone peers that came back, live peers that are gone)"
+            );
+        }
+
+        /// A record that the callback gave before a resolve is in its first answer.
+        #[tokio::test]
+        async fn a_resolve_answers_with_the_record_that_came_before_it() {
+            let lookup = quiet_lookup("order-resolve");
+            seen(&lookup, 1, 1);
+            settle().await;
+            seen(&lookup, 1, 2);
+            assert_eq!(next(&mut resolve(&lookup, 1)).await, data(2));
+        }
+
+        /// An expiry that the callback gave before a resolve leaves no record for it.
+        #[tokio::test]
+        async fn a_resolve_does_not_answer_with_a_record_that_expired_before_it() {
+            let lookup = quiet_lookup("order-resolve-expiry");
+            seen(&lookup, 1, 1);
+            settle().await;
+            expired(&lookup, 1);
+            assert_eq!(next(&mut resolve(&lookup, 1)).await, None);
+        }
+
+        #[tokio::test]
+        async fn a_slow_resolve_reader_gets_the_last_record() {
+            let lookup = quiet_lookup("order-slow-reader");
+            let mut slow = resolve(&lookup, 1);
+            let mut active = resolve(&lookup, 1);
+            seen(&lookup, 1, 1);
+            assert_eq!(next(&mut slow).await, data(1));
+            assert_eq!(next(&mut active).await, data(1));
+            // More records than a channel of 20 holds, while `slow` does not read.
+            for port in 2..=30 {
+                seen(&lookup, 1, port);
+                assert_eq!(next(&mut active).await, data(port), "the other reader");
+            }
+            assert_eq!(next(&mut slow).await, data(30), "the slow reader");
+        }
+
+        #[tokio::test]
+        async fn an_expiry_takes_the_unread_record_from_a_resolve() {
+            let lookup = quiet_lookup("order-unread-expiry");
+            let mut stream = resolve(&lookup, 1);
+            // The poll registers the resolve.
+            assert_eq!(next(&mut stream).await, None);
+            seen(&lookup, 1, 1);
+            settle().await;
+            expired(&lookup, 1);
+            settle().await;
+            assert_eq!(next(&mut stream).await, None, "the record of a gone peer");
+            seen(&lookup, 1, 2);
+            assert_eq!(next(&mut stream).await, data(2), "the resolve stays open");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_resolve_delivers_its_unread_record_and_then_ends() {
+            let lookup = quiet_lookup("order-unread-timeout");
+            let mut stream = resolve(&lookup, 1);
+            assert_eq!(next(&mut stream).await, None);
+            seen(&lookup, 1, 1);
+            time::sleep(MIN_LOOKUP_DURATION * 2).await;
+            assert_eq!(next(&mut stream).await, data(1));
+            assert!(time::timeout(SOON, stream.next()).await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn a_callback_after_the_actor_stopped_does_not_panic() {
+            let lookup = quiet_lookup("order-stopped");
+            let report = lookup.report.clone();
+            drop(lookup);
+            settle().await;
+            (report.0)(Message::Discovered(record(1, 1)));
+            settle().await;
+        }
+    }
+
     /// This module's name signals nextest to run test in a single thread (no other concurrent
     /// tests).
     mod run_in_isolation {
@@ -1752,6 +1953,51 @@ mod tests {
             assert_eq!(discovered_relay_urls.len(), 1);
             assert_eq!(discovered_relay_urls[0], &relay_url);
 
+            Ok(())
+        }
+
+        /// A resolve answers with the last record of a peer.
+        #[tokio::test]
+        #[traced_test]
+        async fn mdns_resolve_returns_latest_record_after_update() -> Result {
+            const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+            let service = own_service_name();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+            let (_, mdns_a) = make_address_lookup(&mut rng, false, &service)?;
+            let (id_b, mdns_b) = make_address_lookup(&mut rng, true, &service)?;
+
+            let data_a =
+                EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:11111".parse().unwrap())]);
+            let data_b =
+                EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:22222".parse().unwrap())]);
+
+            let mut events = mdns_a.subscribe().await;
+            // Refreshes of the old record can come between the two publishes: they are skipped.
+            tokio::time::timeout(UPDATE_TIMEOUT, async {
+                for data in [&data_a, &data_b] {
+                    mdns_b.publish(data);
+                    loop {
+                        let event = events.next().await.std_context("discovery stream closed")?;
+                        if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                            && endpoint_info.endpoint_id == id_b
+                            && endpoint_info.data == *data
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+            .std_context("timed out waiting for the updated record")??;
+
+            let mut stream = mdns_a.resolve(id_b).unwrap();
+            let item = tokio::time::timeout(UPDATE_TIMEOUT, stream.next())
+                .await
+                .std_context("timed out waiting for the resolve answer")?
+                .std_context("resolve stream closed without an item")??;
+            assert_eq!(item.endpoint_info().data, data_b);
             Ok(())
         }
 
