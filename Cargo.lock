@@ -3081,7 +3081,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swarm-discovery"
 version = "0.6.3"
-source = "git+https://github.com/agent-habilis/swarm-discovery?rev=9389d2bbeffd117c622a2d22165515a91feba341#9389d2bbeffd117c622a2d22165515a91feba341"
+source = "git+https://github.com/agent-habilis/swarm-discovery?rev=4fd7c43614d1a2ef80b1d1a655dcc649d8b11242#4fd7c43614d1a2ef80b1d1a655dcc649d8b11242"
 dependencies = [
  "acto",
  "hickory-proto",
