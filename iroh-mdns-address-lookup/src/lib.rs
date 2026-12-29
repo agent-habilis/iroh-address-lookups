@@ -143,6 +143,12 @@ enum Message {
     Subscribe(mpsc::Sender<DiscoveryEvent>),
     #[cfg(test)]
     TimeoutCount(tokio::sync::oneshot::Sender<usize>),
+    /// The record of a peer that the actor holds when it handles this request.
+    #[cfg(test)]
+    Cached(
+        EndpointId,
+        tokio::sync::oneshot::Sender<Option<AddressLookupItem>>,
+    ),
 }
 
 /// The events that a subscriber did not take yet: the last one of each peer.
@@ -741,6 +747,10 @@ impl MdnsAddressLookup {
                         #[cfg(test)]
                         Message::TimeoutCount(reply) => {
                             reply.send(timeouts.len()).ok();
+                        }
+                        #[cfg(test)]
+                        Message::Cached(endpoint_id, reply) => {
+                            reply.send(endpoint_addrs.get(&endpoint_id).cloned()).ok();
                         }
                         Message::Subscribe(subscriber) => {
                             trace!("Mdns Message::Subscribe");
@@ -1609,6 +1619,41 @@ mod tests {
             settle().await;
             expired(&lookup, 1);
             assert_eq!(next(&mut resolve(&lookup, 1)).await, None);
+        }
+
+        /// A resolve reads the last record however the actor orders it with the reports, so this
+        /// test looks at what the actor holds at the moment of a request. Without the drain, the
+        /// actor picks the report or the request first by chance: so there are many peers.
+        #[tokio::test]
+        async fn a_request_finds_the_records_reported_before_it_applied() {
+            let lookup = quiet_lookup("order-applied");
+            let mut missing = 0;
+            for peer in 0..PEERS {
+                seen(&lookup, peer, 1);
+                let (reply, cached) = tokio::sync::oneshot::channel();
+                let request = Message::Cached(peer_id(peer), reply);
+                lookup.sender.send(request).await.unwrap();
+                missing += u64::from(cached.await.unwrap().is_none());
+            }
+            assert_eq!(missing, 0, "of {PEERS} requests, ran before their record");
+        }
+
+        #[tokio::test]
+        async fn a_subscribe_right_after_a_record_gets_it_one_time() {
+            let lookup = quiet_lookup("order-subscribe");
+            seen(&lookup, 1, 1);
+            let mut events = lookup.subscribe().await;
+            let first = time::timeout(SOON, events.next()).await;
+            assert!(
+                matches!(
+                    &first,
+                    Ok(Some(DiscoveryEvent::Discovered { endpoint_info, .. }))
+                        if endpoint_info.endpoint_id == peer_id(1)
+                ),
+                "{first:?}"
+            );
+            let second = time::timeout(SOON, events.next()).await;
+            assert!(second.is_err(), "a second event: {second:?}");
         }
 
         #[tokio::test]
