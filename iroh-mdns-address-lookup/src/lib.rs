@@ -76,7 +76,7 @@ use n0_future::{
 };
 use n0_watcher::{Watchable, Watcher as _};
 use swarm_discovery::{Discoverer, DropGuard, IpClass, Peer};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 
 /// The n0 local service name.
@@ -123,13 +123,12 @@ impl std::fmt::Debug for Report {
 }
 
 impl Report {
-    fn new(sender: mpsc::Sender<Message>, rt: &tokio::runtime::Handle) -> Self {
-        let rt = rt.clone();
+    /// The send does not wait, so the actor gets the records of a peer in the order of the
+    /// calls. A task for each call gave them in any order.
+    fn new(sender: mpsc::UnboundedSender<Message>) -> Self {
         Self(Arc::new(move |message| {
-            let sender = sender.clone();
-            rt.spawn(async move {
-                sender.send(message).await.ok();
-            });
+            // The actor may be gone.
+            sender.send(message).ok();
         }))
     }
 }
@@ -138,10 +137,8 @@ impl Report {
 enum Message {
     Discovered(AddressLookupItem),
     Expired(EndpointId),
-    Resolve(
-        EndpointId,
-        mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>,
-    ),
+    /// The resolve reads the last record of the peer, however late it reads.
+    Resolve(EndpointId, watch::Sender<Option<AddressLookupItem>>),
     Timeout(EndpointId, usize),
     Subscribe(mpsc::Sender<DiscoveryEvent>),
     #[cfg(test)]
@@ -588,7 +585,8 @@ impl MdnsAddressLookup {
         let (send, mut recv) = mpsc::channel(64);
         let task_sender = send.clone();
         let rt = tokio::runtime::Handle::current();
-        let report = Report::new(task_sender.clone(), &rt);
+        let (discoveries, mut discovered) = mpsc::unbounded_channel();
+        let report = Report::new(discoveries);
         #[cfg(test)]
         let test_report = report.clone();
         let address_lookup = MdnsAddressLookup::spawn_discoverer(
@@ -610,7 +608,7 @@ impl MdnsAddressLookup {
             let mut announcer = Announcer::default();
             let mut senders: HashMap<
                 PublicKey,
-                HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
+                HashMap<usize, watch::Sender<Option<AddressLookupItem>>>,
             > = HashMap::default();
             let mut timeouts = JoinSet::new();
             loop {
@@ -621,6 +619,9 @@ impl MdnsAddressLookup {
                     }
                     msg = recv.recv() => {
                         msg
+                    }
+                    Some(msg) = discovered.recv() => {
+                        Some(msg)
                     }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
@@ -647,101 +648,111 @@ impl MdnsAddressLookup {
                     }
                     Some(msg) => msg,
                 };
-                match msg {
-                    Message::Expired(expired_endpoint_id) => {
-                        if expired_endpoint_id == endpoint_id {
-                            continue;
-                        }
-                        trace!(
-                            ?expired_endpoint_id,
-                            "removing endpoint from Mdns address book"
-                        );
-                        endpoint_addrs.remove(&expired_endpoint_id);
-                        subscribers.send(DiscoveryEvent::Expired {
-                            endpoint_id: expired_endpoint_id,
-                        });
-                    }
-                    Message::Discovered(item) => {
-                        let discovered_endpoint_id = item.endpoint_id();
-                        trace!(?discovered_endpoint_id, ?item, "Mdns Message::Discovered");
-                        if discovered_endpoint_id == endpoint_id {
-                            continue;
-                        }
-
-                        let changed = cache_discovery(&mut endpoint_addrs, item.clone());
-                        if changed {
-                            debug!(
-                                ?discovered_endpoint_id,
-                                ?item,
-                                "adding endpoint to Mdns address book"
-                            );
-                        }
-                        if let Some(senders) = senders.get(&discovered_endpoint_id) {
-                            trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            for sender in senders.values() {
-                                // A holder that does not read must not stop the actor. A full
-                                // channel loses this item, and the next sighting comes again.
-                                sender.try_send(Ok(item.clone())).ok();
+                // What the discoverer reported before a request is applied before it. The count
+                // is taken now, so later reports cannot delay the request.
+                let request = !matches!(msg, Message::Discovered(_) | Message::Expired(_));
+                let earlier = if request { discovered.len() } else { 0 };
+                let earlier: Vec<_> = (0..earlier)
+                    .filter_map(|_| discovered.try_recv().ok())
+                    .collect();
+                for msg in earlier.into_iter().chain([msg]) {
+                    match msg {
+                        Message::Expired(expired_endpoint_id) => {
+                            if expired_endpoint_id == endpoint_id {
+                                continue;
                             }
-                        }
-
-                        // A subscriber hears of each change, also of a peer that a resolve asked
-                        // for. A late subscriber gets the known peers when it subscribes.
-                        if changed {
-                            subscribers.send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
+                            trace!(
+                                ?expired_endpoint_id,
+                                "removing endpoint from Mdns address book"
+                            );
+                            endpoint_addrs.remove(&expired_endpoint_id);
+                            // A resolve that did not read the record must not get it now.
+                            for sender in senders.get(&expired_endpoint_id).into_iter().flatten() {
+                                sender.1.send_replace(None);
+                            }
+                            subscribers.send(DiscoveryEvent::Expired {
+                                endpoint_id: expired_endpoint_id,
                             });
                         }
-                    }
-                    Message::Resolve(endpoint_id, sender) => {
-                        let id = last_id + 1;
-                        last_id = id;
-                        trace!(?endpoint_id, "Mdns Message::SendAddrs");
-                        if let Some(item) = endpoint_addrs.get(&endpoint_id) {
-                            debug!(?item, "sending AddressLookupItem");
-                            sender.send(Ok(item.clone())).await.ok();
-                        }
-                        if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
-                            senders_for_endpoint_id.insert(id, sender);
-                        } else {
-                            let mut senders_for_endpoint_id = HashMap::new();
-                            senders_for_endpoint_id.insert(id, sender);
-                            senders.insert(endpoint_id, senders_for_endpoint_id);
-                        }
-                        let timeout_sender = task_sender.clone();
-                        timeouts.spawn(async move {
-                            time::sleep(lookup_duration).await;
-                            trace!(?endpoint_id, "resolution timeout");
-                            timeout_sender
-                                .send(Message::Timeout(endpoint_id, id))
-                                .await
-                                .ok();
-                        });
-                    }
-                    Message::Timeout(endpoint_id, id) => {
-                        trace!(?endpoint_id, "Mdns Message::Timeout");
-                        if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
-                            senders_for_endpoint_id.remove(&id);
-                            if senders_for_endpoint_id.is_empty() {
-                                senders.remove(&endpoint_id);
+                        Message::Discovered(item) => {
+                            let discovered_endpoint_id = item.endpoint_id();
+                            trace!(?discovered_endpoint_id, ?item, "Mdns Message::Discovered");
+                            if discovered_endpoint_id == endpoint_id {
+                                continue;
                             }
-                        }
-                    }
-                    #[cfg(test)]
-                    Message::TimeoutCount(reply) => {
-                        reply.send(timeouts.len()).ok();
-                    }
-                    Message::Subscribe(subscriber) => {
-                        trace!("Mdns Message::Subscribe");
-                        let known =
-                            endpoint_addrs
-                                .values()
-                                .map(|item| DiscoveryEvent::Discovered {
+
+                            let changed = cache_discovery(&mut endpoint_addrs, item.clone());
+                            if changed {
+                                debug!(
+                                    ?discovered_endpoint_id,
+                                    ?item,
+                                    "adding endpoint to Mdns address book"
+                                );
+                            }
+                            if let Some(senders) = senders.get_mut(&discovered_endpoint_id) {
+                                trace!(?item, senders = senders.len(), "sending AddressLookupItem");
+                                // A holder that does not read keeps the last item only.
+                                senders.retain(|_, sender| sender.send(Some(item.clone())).is_ok());
+                            }
+
+                            // A subscriber hears of each change, also of a peer that a resolve asked
+                            // for. A late subscriber gets the known peers when it subscribes.
+                            if changed {
+                                subscribers.send(DiscoveryEvent::Discovered {
                                     endpoint_info: item.endpoint_info().clone(),
                                     last_updated: item.last_updated(),
                                 });
-                        subscribers.push(subscriber, known);
+                            }
+                        }
+                        Message::Resolve(endpoint_id, sender) => {
+                            let id = last_id + 1;
+                            last_id = id;
+                            trace!(?endpoint_id, "Mdns Message::SendAddrs");
+                            if let Some(item) = endpoint_addrs.get(&endpoint_id) {
+                                debug!(?item, "sending AddressLookupItem");
+                                sender.send(Some(item.clone())).ok();
+                            }
+                            if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
+                                senders_for_endpoint_id.insert(id, sender);
+                            } else {
+                                let mut senders_for_endpoint_id = HashMap::new();
+                                senders_for_endpoint_id.insert(id, sender);
+                                senders.insert(endpoint_id, senders_for_endpoint_id);
+                            }
+                            let timeout_sender = task_sender.clone();
+                            timeouts.spawn(async move {
+                                time::sleep(lookup_duration).await;
+                                trace!(?endpoint_id, "resolution timeout");
+                                timeout_sender
+                                    .send(Message::Timeout(endpoint_id, id))
+                                    .await
+                                    .ok();
+                            });
+                        }
+                        Message::Timeout(endpoint_id, id) => {
+                            trace!(?endpoint_id, "Mdns Message::Timeout");
+                            if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
+                                senders_for_endpoint_id.remove(&id);
+                                if senders_for_endpoint_id.is_empty() {
+                                    senders.remove(&endpoint_id);
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        Message::TimeoutCount(reply) => {
+                            reply.send(timeouts.len()).ok();
+                        }
+                        Message::Subscribe(subscriber) => {
+                            trace!("Mdns Message::Subscribe");
+                            let known =
+                                endpoint_addrs
+                                    .values()
+                                    .map(|item| DiscoveryEvent::Discovered {
+                                        endpoint_info: item.endpoint_info().clone(),
+                                        last_updated: item.last_updated(),
+                                    });
+                            subscribers.push(subscriber, known);
+                        }
                     }
                 }
             }
@@ -911,14 +922,23 @@ impl AddressLookup for MdnsAddressLookup {
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
         use futures_util::FutureExt;
 
-        let (send, recv) = mpsc::channel(20);
+        let (send, recv) = watch::channel(None);
         let address_lookup_sender = self.sender.clone();
         let stream = async move {
             address_lookup_sender
                 .send(Message::Resolve(endpoint_id, send))
                 .await
                 .ok();
-            tokio_stream::wrappers::ReceiverStream::new(recv)
+            futures_util::stream::unfold(recv, |mut recv| async move {
+                loop {
+                    recv.changed().await.ok()?;
+                    // `None` is an expiry that took an unread record away.
+                    let last = recv.borrow_and_update().clone();
+                    if let Some(item) = last {
+                        return Some((Ok(item), recv));
+                    }
+                }
+            })
         };
         Some(Box::pin(stream.flatten_stream()))
     }
@@ -945,7 +965,7 @@ mod tests {
             .build(local)
             .unwrap();
         for _ in 0..64 {
-            let (sender, _receiver) = mpsc::channel(20);
+            let (sender, _receiver) = watch::channel(None);
             lookup
                 .sender
                 .send(Message::Resolve(remote, sender))
@@ -1094,7 +1114,7 @@ mod tests {
         let lookup = quiet_lookup("unread-resolve");
         let peer = sighting(2);
         let _unread = {
-            let (sender, receiver) = mpsc::channel(20);
+            let (sender, receiver) = watch::channel(None);
             lookup
                 .sender
                 .send(Message::Resolve(peer.endpoint_id(), sender))
@@ -1102,7 +1122,7 @@ mod tests {
                 .unwrap();
             receiver
         };
-        // The channel of a resolve holds 20 items. Each sighting has new data.
+        // Each sighting has new data.
         for port in 1..=25 {
             see(&lookup, &sighting_on(2, port)).await;
         }
@@ -1180,14 +1200,15 @@ mod tests {
         let lookup = quiet_lookup("pending-resolve");
         let peer = sighting(2);
         let mut events = lookup.subscribe().await;
-        let (sender, mut resolved) = mpsc::channel(20);
+        let (sender, mut resolved) = watch::channel(None);
         lookup
             .sender
             .send(Message::Resolve(peer.endpoint_id(), sender))
             .await
             .unwrap();
         see(&lookup, &peer).await;
-        let first = resolved.recv().await.unwrap().unwrap();
+        resolved.changed().await.unwrap();
+        let first = resolved.borrow_and_update().clone().unwrap();
         assert_eq!(first.endpoint_id(), peer.endpoint_id());
         assert_eq!(discovered_id(&mut events).await, peer.endpoint_id());
     }
