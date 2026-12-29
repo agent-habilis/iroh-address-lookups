@@ -1459,7 +1459,8 @@ mod tests {
 
         use super::{super::*, quiet_lookup};
 
-        const PEERS: u64 = 1600;
+        /// Few enough that the log of the actor, which holds all peers, stays quick.
+        const PEERS: u64 = 64;
         const SOON: Duration = Duration::from_millis(200);
 
         fn peer_id(peer: u64) -> EndpointId {
@@ -1504,12 +1505,25 @@ mod tests {
             time::sleep(Duration::from_millis(500)).await;
         }
 
+        /// Calls `report` from a task of the runtime, as the discoverer does. From outside the
+        /// runtime, spawned tasks mostly run in the order of their spawn.
+        async fn report_from_a_task(
+            lookup: &MdnsAddressLookup,
+            report: impl FnOnce(&MdnsAddressLookup) + Send + 'static,
+        ) {
+            let lookup = lookup.clone();
+            tokio::spawn(async move { report(&lookup) }).await.unwrap();
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn the_records_of_a_peer_arrive_in_callback_order() {
             let lookup = quiet_lookup("order-records");
             for peer in 0..PEERS {
-                seen(&lookup, peer, 1);
-                seen(&lookup, peer, 2);
+                report_from_a_task(&lookup, move |lookup| {
+                    seen(lookup, peer, 1);
+                    seen(lookup, peer, 2);
+                })
+                .await;
             }
             settle().await;
             let last = join_all((0..PEERS).map(|peer| {
@@ -1529,13 +1543,16 @@ mod tests {
             let lookup = quiet_lookup("order-expiry");
             // Even peers end with an expiry, odd peers with a record.
             for peer in 0..PEERS {
-                if peer % 2 == 0 {
-                    seen(&lookup, peer, 1);
-                    expired(&lookup, peer);
-                } else {
-                    expired(&lookup, peer);
-                    seen(&lookup, peer, 2);
-                }
+                report_from_a_task(&lookup, move |lookup| {
+                    if peer % 2 == 0 {
+                        seen(lookup, peer, 1);
+                        expired(lookup, peer);
+                    } else {
+                        expired(lookup, peer);
+                        seen(lookup, peer, 2);
+                    }
+                })
+                .await;
             }
             settle().await;
             let last = join_all((0..PEERS).map(|peer| {
