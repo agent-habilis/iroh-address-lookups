@@ -228,12 +228,12 @@ jobs:
       env:
         RUST_TARGET: ${{ matrix.target }}
       run: |
-        $feat = if ($env:FEATURES) { $env:FEATURES -split '\s+' } else { @() }
+        $feat = @(if ($env:FEATURES) { $env:FEATURES -split '\s+' })
         cargo nextest run --locked --workspace @feat --lib --bins --tests --target $env:RUST_TARGET --no-run
 
     - name: list ignored tests
       run: |
-        $feat = if ($env:FEATURES) { $env:FEATURES -split '\s+' } else { @() }
+        $feat = @(if ($env:FEATURES) { $env:FEATURES -split '\s+' })
         cargo nextest list --locked --workspace @feat --lib --bins --tests --target $env:RUST_TARGET --run-ignored ignored-only
       env:
         NEXTEST_NO_TESTS: "pass"
@@ -242,7 +242,7 @@ jobs:
     - name: tests
       run: |
         mkdir -p output
-        $feat = if ($env:FEATURES) { $env:FEATURES -split '\s+' } else { @() }
+        $feat = @(if ($env:FEATURES) { $env:FEATURES -split '\s+' })
         cargo nextest run --locked --workspace @feat --lib --bins --tests --profile ci --target $env:RUST_TARGET --run-ignored $env:RUN_IGNORED --no-fail-fast --message-format $env:MSG_FORMAT > "output/$($env:OUT_NAME).json"
       env:
         RUST_LOG: ${{ runner.debug && 'TRACE' || 'DEBUG'}}
