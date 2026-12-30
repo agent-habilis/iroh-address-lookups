@@ -30,8 +30,8 @@ futures-util = "0.3"
 # below stops satisfying the trait the forked Endpoint hands back (E0308). The
 # only other way to reconcile that is a [patch.crates-io] in every consumer's
 # workspace root, restated by hand and silently wrong when one drifts.
-iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "cfe16d6a57f049823a44480c11fa7c0a42943f80", default-features = false }
-iroh-base = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "cfe16d6a57f049823a44480c11fa7c0a42943f80", default-features = false, features = ["key"] }
+iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "315b9c6089157a1d9f977446a706360d4b2c278d", default-features = false }
+iroh-base = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "315b9c6089157a1d9f977446a706360d4b2c278d", default-features = false, features = ["key"] }
 n0-error = "1.0.0"
 n0-future = "0.3.2"
 n0-watcher = "1"
@@ -49,7 +49,7 @@ tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
-iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "cfe16d6a57f049823a44480c11fa7c0a42943f80" }
+iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "315b9c6089157a1d9f977446a706360d4b2c278d" }
 n0-tracing-test = "0.3"
 rand = "0.10"
 rand_chacha = "0.10"

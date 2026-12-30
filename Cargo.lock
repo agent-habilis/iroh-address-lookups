@@ -1433,7 +1433,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=cfe16d6a57f049823a44480c11fa7c0a42943f80#cfe16d6a57f049823a44480c11fa7c0a42943f80"
+source = "git+https://github.com/agent-habilis/iroh?rev=315b9c6089157a1d9f977446a706360d4b2c278d#315b9c6089157a1d9f977446a706360d4b2c278d"
 dependencies = [
  "backon",
  "blake3",
@@ -1483,7 +1483,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=cfe16d6a57f049823a44480c11fa7c0a42943f80#cfe16d6a57f049823a44480c11fa7c0a42943f80"
+source = "git+https://github.com/agent-habilis/iroh?rev=315b9c6089157a1d9f977446a706360d4b2c278d#315b9c6089157a1d9f977446a706360d4b2c278d"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1501,7 +1501,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=cfe16d6a57f049823a44480c11fa7c0a42943f80#cfe16d6a57f049823a44480c11fa7c0a42943f80"
+source = "git+https://github.com/agent-habilis/iroh?rev=315b9c6089157a1d9f977446a706360d4b2c278d#315b9c6089157a1d9f977446a706360d4b2c278d"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1592,7 +1592,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=cfe16d6a57f049823a44480c11fa7c0a42943f80#cfe16d6a57f049823a44480c11fa7c0a42943f80"
+source = "git+https://github.com/agent-habilis/iroh?rev=315b9c6089157a1d9f977446a706360d4b2c278d#315b9c6089157a1d9f977446a706360d4b2c278d"
 dependencies = [
  "blake3",
  "bytes",
@@ -2021,7 +2021,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=6a6c21ed71224a47f5361beb5ea480a44cf31d8f#6a6c21ed71224a47f5361beb5ea480a44cf31d8f"
+source = "git+https://github.com/agent-habilis/net-tools?rev=403f7d21b6c9e2e687cb5975fe9b2c8cc37d2ebd#403f7d21b6c9e2e687cb5975fe9b2c8cc37d2ebd"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2421,7 +2421,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=6a6c21ed71224a47f5361beb5ea480a44cf31d8f#6a6c21ed71224a47f5361beb5ea480a44cf31d8f"
+source = "git+https://github.com/agent-habilis/net-tools?rev=403f7d21b6c9e2e687cb5975fe9b2c8cc37d2ebd#403f7d21b6c9e2e687cb5975fe9b2c8cc37d2ebd"
 dependencies = [
  "base64",
  "bytes",
