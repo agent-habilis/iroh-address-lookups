@@ -54,7 +54,7 @@
 //! [`AddrFilter`]: iroh::address_lookup::AddrFilter
 //! [`RelayUrl`]: iroh_base::RelayUrl
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex},
@@ -333,8 +333,7 @@ impl Announcer {
                 changes.push(Change::RemoveTxt(key));
             }
         }
-        let addrs = current.addrs.iter();
-        changes.extend(addrs.map(|addr| Change::Add(addr.port(), vec![addr.ip()])));
+        changes.extend(Change::adds(&current.addrs));
         self.removed.clear();
         changes
     }
@@ -365,8 +364,7 @@ impl Announced {
                 });
             }
         }
-        let added = next.addrs.difference(&self.addrs);
-        changes.extend(added.map(|addr| Change::Add(addr.port(), vec![addr.ip()])));
+        changes.extend(Change::adds(next.addrs.difference(&self.addrs)));
         for stale in self.addrs.difference(&next.addrs) {
             let port = stale.port();
             if !next.addrs.iter().any(|addr| addr.port() == port) {
@@ -385,6 +383,15 @@ impl Announced {
 }
 
 impl Change {
+    /// 1 `Add` for each port of `addrs`, so that many addresses do not fill the mailbox.
+    fn adds<'a>(addrs: impl IntoIterator<Item = &'a SocketAddr>) -> impl Iterator<Item = Self> {
+        let mut ports = BTreeMap::<u16, Vec<IpAddr>>::new();
+        for addr in addrs {
+            ports.entry(addr.port()).or_default().push(addr.ip());
+        }
+        ports.into_iter().map(|(port, ips)| Self::Add(port, ips))
+    }
+
     /// Returns the TXT key of a value that `swarm-discovery` refused.
     fn apply(self, discoverer: &DropGuard) -> Option<&'static str> {
         match self {
@@ -1449,6 +1456,37 @@ mod tests {
                 }
                 assert_eq!(&state, next, "from {old:?}");
             }
+        }
+    }
+
+    /// `swarm-discovery` drops the messages that do not fit in its mailbox.
+    #[test]
+    fn many_addresses_on_1_port_are_1_message() {
+        let addrs: BTreeSet<SocketAddr> = (0..=255)
+            .map(|host| SocketAddr::from(([10, 0, 0, host], 1)))
+            .collect();
+        let next = Announced {
+            addrs: addrs.clone(),
+            ..Announced::default()
+        };
+        let mut announcer = Announcer::default();
+        for (made_by, changes) in [
+            ("update", announcer.update(next)),
+            ("repair", announcer.repair()),
+        ] {
+            let adds: Vec<_> = changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Add(port, ips) => Some((*port, ips)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(adds.len(), 1, "{made_by}: messages that add");
+            let added: BTreeSet<SocketAddr> = adds
+                .iter()
+                .flat_map(|(port, ips)| ips.iter().map(|ip| SocketAddr::new(*ip, *port)))
+                .collect();
+            assert_eq!(added, addrs, "{made_by}");
         }
     }
 
